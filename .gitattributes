@@ -1,0 +1,2 @@
+# Keep the large MSR traces (106 MB) out of `make zip`; they stay in the repository.
+data/*.zst export-ignore

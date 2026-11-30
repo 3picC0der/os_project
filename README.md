@@ -116,7 +116,16 @@ Five real block traces are committed in `data/` as `msr_<name>.oracleGeneral.zst
 public copies from
 `https://ftp.pdl.cmu.edu/pub/datasets/twemcacheWorkload/cacheDatasets/msr/`.
 `make experiments` converts each one to `data/msr_<name>.csv` on its first run
-(the CSVs are large, so they are not committed). To convert one yourself:
+(the CSVs are large, so they are not committed).
+
+**The submission ZIP (`make zip`) does not include these traces**, to keep it small
+(about 7 MB instead of 108 MB). Everything else runs without them: the build, the
+tests, the synthetic experiments, and the demo except its MSR steps. `make experiments`
+skips a missing trace with a note. To run the MSR experiments, clone the repository
+(`git clone https://github.com/3picC0der/os_project`) or download the five files from
+its [`data/`](https://github.com/3picC0der/os_project/tree/main/data) folder into `data/`.
+
+To convert one yourself:
 
 ```bash
 python3 tools/msr_to_trace.py data/msr_hm_0.oracleGeneral.zst data/msr_hm_0.csv

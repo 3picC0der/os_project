@@ -31,6 +31,7 @@ report:
 	    --print-to-pdf=ICS433_Final_Report.pdf "file://$$PWD/final_report.html"
 
 # Submission archive of everything committed to git (no binaries, no converted CSVs).
+# The MSR traces in data/ are left out (see .gitattributes); they stay in the repository.
 zip:
 	mkdir -p dist
 	git archive --format=zip --prefix=os_project/ -o dist/ICS433_VM_Simulator.zip HEAD
