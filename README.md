@@ -5,7 +5,8 @@ Team: Belal Shebl (202361930), Muhammad Ammar Sohail (202356790).
 
 A multi-process virtual-memory simulator written in C. Python is used only to run
 the experiments and draw the charts. The final report is
-[`docs/ICS433_Final_Report.pdf`](docs/ICS433_Final_Report.pdf).
+[`docs/ICS433_Final_Report.pdf`](docs/ICS433_Final_Report.pdf), and the presentation slides are
+[`docs/ICS433_Final_Presentation.pptx`](docs/ICS433_Final_Presentation.pptx).
 
 ## What the project does
 
@@ -178,6 +179,6 @@ analysis/run_experiments.py   runs all experiments, writes tables and charts
 traces/                saved input traces (generated once, reused by every policy)
 data/                  the five MSR traces (compressed)
 results/               CSV results, results.md, step/warning logs, figures
-docs/                  final report (PDF + HTML source), diagrams, demo script,
-                       and the Phase 2 progress report in docs/phase2/
+docs/                  final report (PDF + HTML source), presentation slides (PPTX),
+                       diagrams, demo script, and the Phase 2 progress report in docs/phase2/
 ```
