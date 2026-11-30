@@ -1,14 +1,14 @@
 /*
  * main.c - vmsim command-line interface.
  *
- *   vmsim run     -p fifo|lru|clock|fifo-r -f FRAMES [-l PREFIX] [-c] TRACE
+ *   vmsim run     -p fifo|lru|clock|fifo-r|fifo-rd -f FRAMES [-l PREFIX] [-c] TRACE
  *       Runs one policy and prints per-process and system tables.
  *       -l PREFIX writes PREFIX_steps.csv and PREFIX_warnings.csv.
  *       -c checks every invariant after every reference (slow on big traces).
  *
  *   vmsim compare TRACE FRAMES_LIST
- *       Runs FIFO, LRU, Clock and FIFO-Reinsertion for each frame count in a comma-separated
- *       list and prints one CSV row per run. A count may be a percentage of
+ *       Runs FIFO, LRU, Clock, FIFO-Reinsertion and FIFO-RD for each frame count in a
+ *       comma-separated list and prints one CSV row per run. A count may be a percentage of
  *       the trace's distinct pages, e.g. "2,3,4,8,0.1%,10%".
  *       Any FIFO fault-count increase between adjacent frame counts
  *       (Belady's anomaly) is reported on stderr.
@@ -27,7 +27,7 @@
 static void usage(void)
 {
     fprintf(stderr,
-        "usage: vmsim run -p fifo|lru|clock|fifo-r -f FRAMES [-l PREFIX] [-c] TRACE\n"
+        "usage: vmsim run -p fifo|lru|clock|fifo-r|fifo-rd -f FRAMES [-l PREFIX] [-c] TRACE\n"
         "       vmsim compare TRACE FRAMES[,FRAMES...]   (FRAMES may be N or P%%)\n");
     exit(2);
 }
@@ -68,25 +68,30 @@ static void print_report(const Sim *s)
 {
     char buf[32];
     const Trace *t = s->t;
-    printf("policy %s, %d frames, %ld references, %d processes, %d distinct pages\n\n",
-           policy_name(s->policy), s->nframes, t->n, t->nprocs, t->npages);
-    printf("%6s %9s %9s %9s %8s %9s %9s %8s %11s\n",
-           "pid", "refs", "hits", "faults", "fault%", "page-ins", "evict-wb", "flushes", "first-warn");
+    printf("policy %s, %d frames, %ld references, %d process%s, %d distinct pages\n\n",
+           policy_name(s->policy), s->nframes, t->n, t->nprocs, t->nprocs == 1 ? "" : "es",
+           t->npages);
+    printf("%6s %9s %9s %9s %8s %9s %9s %8s %11s %7s\n", "pid", "refs", "hits", "faults",
+           "fault%", "page-ins", "evict-wb", "flushes", "first-warn", "phases");
     for (int i = 0; i < t->nprocs; i++) {
         const Proc *p = &s->procs[i];
-        printf("%6d %9ld %9ld %9ld %7.2f%% %9ld %9ld %8ld %11s\n",
+        printf("%6d %9ld %9ld %9ld %7.2f%% %9ld %9ld %8ld %11s %7ld\n",
                t->proc_pid[i], p->refs, p->hits, p->faults, 100 * rate(p->faults, p->refs),
-               p->faults, p->writebacks, p->flushes, step_str(p->first_warn, buf, sizeof buf));
+               p->faults, p->writebacks, p->flushes, step_str(p->first_warn, buf, sizeof buf),
+               p->phases);
     }
-    printf("%6s %9ld %9ld %9ld %7.2f%% %9ld %9ld %8ld %11s\n\n",
+    printf("%6s %9ld %9ld %9ld %7.2f%% %9ld %9ld %8ld %11s %7ld\n\n",
            "all", s->step, s->hits, s->faults, 100 * rate(s->faults, s->step),
-           s->faults, s->writebacks, s->flushes, step_str(s->first_sys_warn, buf, sizeof buf));
+           s->faults, s->writebacks, s->flushes, step_str(s->first_sys_warn, buf, sizeof buf),
+           s->phases);
     if (t->n == 0) {
         printf("empty trace: rates N/A, no warnings\n");
         return;
     }
     printf("frame utilization: mean %.3f, peak %.3f\n", s->util_sum / s->step, s->util_peak);
     printf("thrashing warning (heuristic): on for %ld of %ld steps\n", s->sys_warn_steps, s->step);
+    printf("phase changes detected: %ld%s\n", s->phases,
+           s->policy == FIFO_RD && s->phases ? " (FIFO-RD demoted the process's pages at each)" : "");
 }
 
 static int cmd_run(int argc, char **argv)
@@ -99,7 +104,8 @@ static int cmd_run(int argc, char **argv)
         switch (opt) {
         case 'p':
             if (policy_parse(optarg, &policy) != 0) {
-                fprintf(stderr, "unknown policy '%s' (use fifo, lru, clock or fifo-r)\n", optarg);
+                fprintf(stderr, "unknown policy '%s' (use fifo, lru, clock, fifo-r or fifo-rd)\n",
+                        optarg);
                 return 2;
             }
             have_policy = 1;
@@ -138,9 +144,14 @@ static int cmd_run(int argc, char **argv)
         s.warnlog = fopen(path, "w");
         if (!s.steplog || !s.warnlog) {
             perror(prefix);
+            if (s.steplog) fclose(s.steplog);
+            if (s.warnlog) fclose(s.warnlog);
+            sim_free(&s);
+            trace_free(&t);
             return 1;
         }
-        fprintf(s.steplog, "step,pid,page,op,result,frame,ws,fault_rate,demand_pre,demand_post,used,sys_warn\n");
+        fprintf(s.steplog, "step,pid,page,op,result,frame,ws,fault_rate,demand_pre,demand_post,"
+                           "used,sys_warn,phase_change\n");
         fprintf(s.warnlog, "step,pid,event,ws,fault_rate,demand\n");
     }
 
@@ -184,20 +195,22 @@ static int cmd_compare(int argc, char **argv)
     free(list);
 
     printf("policy,frames,refs,hits,faults,fault_rate,page_ins,evict_writebacks,"
-           "completion_flushes,util_mean,util_peak,warn_steps,first_warn\n");
+           "completion_flushes,util_mean,util_peak,warn_steps,first_warn,phase_changes\n");
     long fifo_faults[64];
     for (int p = 0; p < NPOLICIES; p++) {
         for (int i = 0; i < nf; i++) {
             Sim s;
             if (sim_init(&s, &t, (Policy)p, frames[i]) != 0) {
                 fprintf(stderr, "out of memory\n");
+                trace_free(&t);
                 return 1;
             }
             sim_run(&s);
-            printf("%s,%d,%ld,%ld,%ld,%.6f,%ld,%ld,%ld,%.4f,%.4f,%ld,%ld\n",
+            printf("%s,%d,%ld,%ld,%ld,%.6f,%ld,%ld,%ld,%.4f,%.4f,%ld,%ld,%ld\n",
                    policy_name(s.policy), s.nframes, s.step, s.hits, s.faults,
                    rate(s.faults, s.step), s.faults, s.writebacks, s.flushes,
-                   t.n ? s.util_sum / t.n : 0.0, s.util_peak, s.sys_warn_steps, s.first_sys_warn);
+                   t.n ? s.util_sum / t.n : 0.0, s.util_peak, s.sys_warn_steps, s.first_sys_warn,
+                   s.phases);
             if (p == FIFO)
                 fifo_faults[i] = s.faults;
             sim_free(&s);

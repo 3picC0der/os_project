@@ -14,12 +14,13 @@
 
 #include <stdio.h>
 
-typedef struct {
-    int       pid;   /* process id as written in the file             */
+typedef struct {                /* fields ordered largest first: 24 bytes */
     long long page;  /* virtual page number as written in the file    */
-    char      op;    /* 'R' or 'W'                                     */
+    int       pid;   /* process id as written in the file             */
     int       proc;  /* dense process index: 0 .. nprocs-1             */
     int       key;   /* dense id of the (pid, page) pair: 0 .. npages-1 */
+    char      op;    /* 'R' or 'W'                                     */
+    char      first; /* 1 if this is the first use of the (pid, page)   */
 } Ref;
 
 typedef struct {

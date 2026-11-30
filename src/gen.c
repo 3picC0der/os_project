@@ -63,6 +63,30 @@ static void usage(void)
     exit(2);
 }
 
+/* Strict number parsing: the whole argument must be a number, e.g. "2.5"
+ * is rejected for -n and "abc" for every option. */
+static long whole(const char *s, int opt)
+{
+    char *end;
+    long v = strtol(s, &end, 10);
+    if (*s == '\0' || *end != '\0') {
+        fprintf(stderr, "vmgen: -%c needs a whole number, got '%s'\n", opt, s);
+        exit(2);
+    }
+    return v;
+}
+
+static double real(const char *s, int opt)
+{
+    char *end;
+    double v = strtod(s, &end);
+    if (*s == '\0' || *end != '\0') {
+        fprintf(stderr, "vmgen: -%c needs a number, got '%s'\n", opt, s);
+        exit(2);
+    }
+    return v;
+}
+
 static void phase_trace(int pages)
 {
     printf("pid,page,op\n");
@@ -83,20 +107,20 @@ int main(int argc, char **argv)
     optind = 2;
     while ((opt = getopt(argc, argv, "s:n:r:p:a:w:k:")) != -1) {
         switch (opt) {
-        case 's': seed   = atol(optarg); break;
-        case 'n': procs  = atoi(optarg); break;
-        case 'r': refs   = atol(optarg); break;
-        case 'p': pages  = atoi(optarg); break;
-        case 'a': alpha  = atof(optarg); break;
-        case 'w': writep = atof(optarg); break;
-        case 'k': phases = atoi(optarg); break;
+        case 's': seed   = whole(optarg, opt); break;
+        case 'n': procs  = (int)whole(optarg, opt); break;
+        case 'r': refs   = whole(optarg, opt); break;
+        case 'p': pages  = (int)whole(optarg, opt); break;
+        case 'a': alpha  = real(optarg, opt); break;
+        case 'w': writep = real(optarg, opt); break;
+        case 'k': phases = (int)whole(optarg, opt); break;
         default: usage();
         }
     }
     if (pages == 0)
         pages = strcmp(mode, "phase") == 0 ? 8 : 100;
     if (procs < 1 || refs < 1 || pages < 1 || phases < 1 || alpha < 0 || writep < 0 || writep > 1) {
-        fprintf(stderr, "vmgen: invalid parameter\n");
+        fprintf(stderr, "vmgen: need -n, -r, -p, -k >= 1, -a >= 0 and 0 <= -w <= 1\n");
         return 2;
     }
 
@@ -113,8 +137,10 @@ int main(int argc, char **argv)
     double *cdf = malloc(pages * sizeof *cdf);
     long *count = calloc(procs, sizeof *count);  /* references issued so far */
     long *quota = malloc(procs * sizeof *quota); /* references each process issues */
-    if (!cdf || !count || !quota)
+    if (!cdf || !count || !quota) {
+        fprintf(stderr, "vmgen: out of memory\n");
         return 1;
+    }
     for (int i = 0; i < pages; i++)
         cdf[i] = (i ? cdf[i - 1] : 0) + 1.0 / pow(i + 1, alpha);
     for (int p = 0; p < procs; p++)

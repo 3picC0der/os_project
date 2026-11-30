@@ -4,7 +4,8 @@
  * Loading happens in two passes:
  *   1. parse every line into a Ref (rejecting the file on the first error);
  *   2. give every process and every (pid, page) pair a small dense index,
- *      so the simulator can use plain arrays instead of hash lookups.
+ *      so the simulator can use plain arrays instead of hash lookups, and
+ *      mark each reference that is the first use of its page.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "trace.h"
@@ -120,7 +121,8 @@ static int assign_ids(Trace *t)
                 break;
             slot = (slot + 1) & (cap - 1);
         }
-        if (table[slot] == 0) {                       /* first time we see this page */
+        r->first = (table[slot] == 0);
+        if (r->first) {                               /* first time we see this page */
             int k = t->npages++;
             t->key_proc[k] = p;
             t->key_page[k] = r->page;

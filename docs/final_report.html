@@ -1,0 +1,903 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ICS 433 Final Report: Virtual Memory Management Simulator</title>
+<style>
+  @page { size: A4; margin: 20mm 18mm 20mm 18mm; }
+  body { font-family: "Times New Roman", Times, serif; font-size: 11pt; line-height: 1.38; color: #000;
+         background: #fff; margin: 0; }
+  .title { text-align: center; margin: 0 0 14px; }
+  .title h1 { font-size: 18pt; margin: 0 0 6px; line-height: 1.2; }
+  .title .sub { font-size: 12.5pt; margin: 0 0 12px; }
+  .title p { margin: 2px 0; }
+  h2 { font-size: 13pt; margin: 18px 0 6px; break-after: avoid; }
+  h3 { font-size: 11.5pt; margin: 12px 0 4px; break-after: avoid; }
+  h4 { font-size: 11pt; font-style: italic; font-weight: normal; margin: 10px 0 3px; break-after: avoid; }
+  p { margin: 5px 0; text-align: justify; }
+  .abstract { margin: 10px 24px; }
+  .abstract p { font-size: 10.5pt; }
+  table { border-collapse: collapse; width: 100%; margin: 4px 0 10px; font-size: 9.5pt; }
+  table.keep { break-inside: avoid; }
+  th, td { border: 1px solid #000; padding: 2px 5px; text-align: left; vertical-align: top; }
+  th { font-weight: bold; }
+  tr { break-inside: avoid; }
+  td.n, th.n { text-align: right; }
+  .tcap { font-size: 10pt; margin: 10px 0 2px; break-after: avoid; }
+  figure { margin: 10px 0 12px; text-align: center; break-inside: avoid; }
+  figure img { max-width: 100%; }
+  figcaption { font-size: 10pt; margin-top: 4px; text-align: justify; }
+  pre { font-family: Menlo, Consolas, monospace; font-size: 7.8pt; line-height: 1.3; text-align: left;
+        border: 1px solid #999; padding: 5px 7px; margin: 4px 0 8px; white-space: pre; overflow: hidden;
+        break-inside: avoid; }
+  code { font-family: Menlo, Consolas, monospace; font-size: 9pt; }
+  ul, ol { margin: 4px 0 6px 22px; padding: 0; } li { margin: 2px 0; text-align: justify; }
+  .refs p { text-indent: -22px; padding-left: 22px; text-align: left; font-size: 10pt; margin: 3px 0; }
+  .pb { break-before: page; }
+  .small { font-size: 9.5pt; }
+</style>
+</head>
+<body>
+
+<div class="title">
+  <p>ICS 433 &ndash; Operating Systems Lab &middot; Final Project Report &middot; KFUPM, Term 261 (Fall 2026)</p>
+  <h1>Virtual Memory Management Simulator</h1>
+  <p class="sub">Replicating &ldquo;FIFO can be Better than LRU&rdquo; (HotOS 2023) and extending it to
+    shifting working sets in a shared-server page cache</p>
+  <p>Belal Shebl (202361930) &middot; Muhammad Ammar Sohail (202356790)</p>
+  <p>Code: <a href="https://github.com/3picC0der/os_project">github.com/3picC0der/os_project</a></p>
+</div>
+
+<div class="abstract">
+<p><b>Abstract.</b> When physical memory is full, the operating system must choose a page to evict. The
+common belief is that LRU makes better choices than the cheaper Clock algorithm. A HotOS 2023 paper by Yang
+et al. showed the opposite on thousands of block and web cache traces: FIFO-Reinsertion, a one-bit form of
+Clock, has a lower miss ratio than LRU. In a footnote, the authors guessed that this may not hold for
+virtual memory, where working sets change suddenly, but they did not test it. We built a multi-process
+virtual-memory simulator in C for one use case, the page cache of a shared server, in which several
+processes share one pool of frames. It implements FIFO, LRU, Clock and FIFO-Reinsertion with demand paging,
+dirty-page write-back, process cleanup, working-set windows and a thrashing-warning heuristic, and it is
+checked by 679 unit-test checks and executable invariants. We first replicate the paper. On Zipf workloads
+and on five of the paper's own MSR Cambridge traces, FIFO-Reinsertion beats LRU, and our LRU fault rate on
+MSR hm_0 (0.5263) matches the paper's Table 2 exactly. We then test the footnote. When processes change
+their working sets often and memory is large, FIFO-Reinsertion does lose to LRU, by up to 2.6%, because
+reference bits set in the old phase protect stale pages for one more pass of the clock hand. Our
+contribution, FIFO-RD, detects a phase change when every page in a process's recent working set is new, and
+then clears that process's reference bits. It finds 98% of the real phase changes, turns five of the seven
+settings where FIFO-Reinsertion lost into wins over LRU, and matches FIFO-Reinsertion within 0.5% on four of
+the five real traces.</p>
+<p><b>Keywords:</b> virtual memory; page replacement; Clock and FIFO-Reinsertion; LRU; working-set model;
+phase change; thrashing.</p>
+</div>
+
+<h2>1. Introduction</h2>
+<p>Virtual memory lets every process use a large private address space while only part of it is in physical
+memory. When a process touches a page that is not resident, a page fault brings it in. If no frame is free,
+the replacement policy decides which resident page to evict. Each wrong choice costs another fault later, and
+each fault costs a disk or SSD read that is orders of magnitude slower than a memory access. The choice of
+policy therefore matters, especially when many processes compete for the same frames.</p>
+<p>Two families dominate. LRU evicts the page that was used least recently. It needs to update its recency
+order on every memory access, which is too costly to do exactly in an operating system. Clock (also called
+Second Chance) keeps one reference bit per frame and a &ldquo;hand&rdquo; that sweeps the frames. It is
+cheap, and it is what real kernels approximate. Textbooks usually present Clock as an approximation of LRU
+that gives up some accuracy for speed [10, 14].</p>
+<p>Yang et al. [1] challenged this view. On 5,307 block and web cache traces they found that FIFO-Reinsertion,
+which is one-bit Clock in which a newly inserted object starts with its bit cleared, has a lower miss ratio
+than LRU on most traces. They explain the result with two ideas: <i>lazy promotion</i> (a hit only sets a bit;
+the page is kept only when the hand reaches it) and <i>quick demotion</i> (a page that is not reused is
+evicted on the hand's first pass). In their footnote 2 they add that this may not apply to virtual memory,
+where LRU &ldquo;can better adapt to sudden working set changes&rdquo;. They did not test this.</p>
+<p>Our project started as a virtual-memory simulator with FIFO, LRU and Clock, per-process statistics and a
+thrashing analysis. Following the instructor's guidance, we anchored it on this paper and on one use case:
+the page cache of a shared server. This report makes four contributions:</p>
+<ol>
+  <li>A tested C simulator of a multi-process virtual-memory system: a shared frame pool, five replacement
+      policies, page-ins, eviction write-backs and completion flushes counted separately, process cleanup,
+      working-set windows and a thrashing-warning heuristic.</li>
+  <li>A replication of the paper's main result on synthetic Zipf workloads and five real MSR Cambridge traces,
+      with an exact match of the paper's LRU value on MSR hm_0. We also show that one detail decides the
+      result: whether a newly loaded page starts with its reference bit set (the operating-system Clock in our
+      proposal) or cleared (the paper's FIFO-Reinsertion).</li>
+  <li>A test of the paper's footnote 2. We map where FIFO-Reinsertion loses to LRU when working sets shift,
+      and we explain why: reference bits set in the old phase keep stale pages alive for one more lap of the
+      hand, while new pages, loaded with bit 0, are evicted first.</li>
+  <li>FIFO-RD, a small extension of FIFO-Reinsertion (about 30 lines of C) that detects a phase change from the
+      process's working-set window and then clears that process's reference bits. We evaluate it on the
+      shifting workloads and on the paper's own workloads, including the case where it does not help.</li>
+</ol>
+<p>Section 2 defines the problem and objectives. Section 3 gives the background. Section 4 describes the
+design and Section 5 the implementation. Section 6 explains how we tested and measured, Section 7 presents
+the results and Section 8 discusses them. Sections 9 and 10 cover limitations and conclusions.</p>
+
+<h2>2. Problem Definition and Objectives</h2>
+<p><b>Use case.</b> A shared server runs several processes, for example worker processes of a web service or
+batch jobs, on a fixed amount of RAM. All of them draw frames from one global pool. The question for the
+operating system is which replacement policy keeps the number of page faults, and the disk writes caused by
+dirty pages, as low as possible when the processes compete for memory and change their behaviour over time.</p>
+<p><b>Research questions.</b></p>
+<ul>
+  <li>Q1. Does the paper's result, FIFO-Reinsertion beating LRU, hold in our simulator on the paper's own kind
+      of workloads?</li>
+  <li>Q2. Does it still hold for virtual-memory workloads in which processes change their working sets
+      (the paper's footnote 2)? If not, where and why does it fail?</li>
+  <li>Q3. Can a cheap change to FIFO-Reinsertion remove that failure without losing its advantage elsewhere?</li>
+</ul>
+<p><b>Objectives.</b> From the approved proposal, updated after the reviews: (O1) implement and test FIFO,
+LRU and Clock on one memory model, plus the paper's FIFO-Reinsertion and our FIFO-RD; (O2) support multi-process
+CSV traces, a seeded workload generator and explicit process cleanup; (O3) measure per-process and system
+faults, hits, page-ins, eviction write-backs, completion flushes, frame occupancy and working-set demand;
+(O4) estimate working sets and flag periods of high fault rate and excess demand; (O5) compare policies
+automatically and flag Belady's FIFO anomaly; (O6) replicate the paper and test its footnote 2 for our use
+case; (O7) contribute an improvement and evaluate it.</p>
+<p><b>Response to the proposal review.</b> Table 1 lists every item of the reviewer's feedback and how the
+final system addresses it.</p>
+<p class="tcap">Table 1. Proposal feedback and how it is addressed.</p>
+<table class="keep">
+  <tr><th style="width:36%">Feedback</th><th>What we did</th></tr>
+  <tr><td>1. Keep the (pid, page) identity, frame ownership, FIFO/LRU/Clock and flush rules as executable
+      invariants.</td><td><code>sim_check()</code> verifies after any step: hits + faults = references; each
+      occupied frame holds one page and the page table points back to it; no page is resident twice;
+      occupancy &le; F; finished processes own no frames; the FIFO/LRU queue holds exactly the resident pages;
+      per-process counts sum to the totals; demand D equals the sum of active working sets; first uses in a
+      window never exceed its distinct pages. The tests call it after every reference, and
+      <code>vmsim run -c</code> does so on any trace.</td></tr>
+  <tr><td>2. Report the thrashing warning as a heuristic; compare onset across working-set sizes.</td>
+      <td>Labelled &ldquo;heuristic&rdquo; in the code, the program output and this report. Onset and clearance
+      are measured for middle-phase working sets of 3 to 16 pages (Section 7.8). We also state its built-in
+      limit: it cannot fire once F &ge; 20 &times; the number of active processes.</td></tr>
+  <tr><td>3. Use two or more independent random seeds and summarise variability.</td>
+      <td>Every synthetic workload uses seeds 11, 23 and 47. Tables give the mean &plusmn; sample standard
+      deviation; head-to-head counts are per run.</td></tr>
+  <tr><td>4. A precise cleanup test: a process finishes, its frames are reused; check the Clock hand and
+      per-process totals.</td><td>Test <code>test_cleanup_and_reuse</code> follows the hand step by step
+      (0 &rarr; 1 &rarr; 0 &rarr; 1 &rarr; 1), checks that the freed frames are reused lowest first, and
+      checks per-process totals and empty FIFO/LRU queues (Appendix A).</td></tr>
+  <tr><td>5. Label page-in, eviction write-back and completion-flush counts separately.</td>
+      <td>Separate columns everywhere: <code>page-ins</code>, <code>evict-wb</code> and <code>flushes</code> in
+      the program output, and separate columns in every CSV and table. Section 7.7 shows why the split
+      matters.</td></tr>
+</table>
+<p><b>Changes since the proposal and Phase 2.</b> As agreed with the instructor, the simulator is written in
+C and Python is used only for analysis; the project is anchored on the HotOS 2023 paper and on the
+shared-server use case. Since Phase 2 we completed the planned work: four more MSR traces (prn_0, proj_0,
+usr_2, web_2), the footnote-2 study over shift frequency and memory size, and an expected-versus-actual test
+report (Appendix A). We added FIFO-RD, phase-change detection, strict argument checking in the generator, and
+this report. The two optional items in the Phase 2 plan, a configurable window and threshold and a
+process-count pressure sweep, were left out so that the time went into the contribution. Every feature
+reported as complete in Phase 2 still works and is still tested.</p>
+
+<h2>3. Background and Related Concepts</h2>
+<h3>3.1 Virtual memory and demand paging</h3>
+<p>A virtual address is split into a page number and an offset. The page table of each process maps its pages
+to physical frames. With demand paging, a page is loaded only when it is first referenced; the reference
+causes a page fault, and the operating system performs a <i>page-in</i>. A page that has been written since
+it was loaded is <i>dirty</i>: evicting it requires writing it back to disk first, while a clean page can be
+dropped [10]. Under <i>global replacement</i>, a fault may evict a page of any process; under local
+replacement, only the faulting process's own pages.</p>
+<h3>3.2 Replacement policies</h3>
+<p>Belady's MIN (OPT) evicts the page used furthest in the future; it is optimal but needs future knowledge
+[5]. FIFO evicts the oldest loaded page. It can suffer <i>Belady's anomaly</i>: more frames can cause more
+faults [6]. LRU evicts the least recently used page; it is a stack algorithm and never shows the anomaly, but
+exact LRU must update its order on every reference. <i>Clock</i> [7] keeps a reference bit per frame, set by
+the hardware on each access, and a hand. On a fault, the hand clears 1-bits and moves on until it finds a
+0-bit page, which it evicts. A page that was used since the last pass thus gets a &ldquo;second chance&rdquo;.</p>
+<h3>3.3 Working sets and thrashing</h3>
+<p>Denning's working set W(t, &tau;) is the set of distinct pages a process referenced in its last &tau;
+references [3]. Programs move through <i>phases</i>, each with its own working set. When the sum of the working
+sets of the active processes exceeds physical memory, processes keep stealing each other's frames and spend
+their time faulting: this is <i>thrashing</i> [4]. Related techniques use the working set or the page-fault
+frequency to control memory allocation, for example PFF [9] and WSClock [8].</p>
+<h3>3.4 The paper: lazy promotion and quick demotion</h3>
+<p>Yang et al. [1] compare eviction algorithms on 5,307 traces and measure the miss ratio reduction relative
+to FIFO. FIFO-Reinsertion keeps objects in a FIFO queue with one bit each; a hit sets the bit; at eviction, an
+object whose bit is set is reinserted with the bit cleared. Their footnote 1 notes that this is the same
+algorithm as one-bit Clock and Second Chance. The paper's point is that its two properties, lazy promotion and
+quick demotion, beat LRU's eager promotion on every hit. Their follow-up work turned these ideas into S3-FIFO
+[13], related to classic designs such as 2Q [11] and ARC [12]. In footnote 2 the authors suggest that the
+result may not carry over to virtual memory with sudden working-set changes.</p>
+<h3>3.5 Two versions of Clock</h3>
+<p>The details matter. In the operating-system convention, the access that brings a page in also sets its
+reference bit, so a newly loaded page starts with bit 1; our proposal defined Clock this way. In the caching
+convention used by the paper, a new object starts with bit 0, so it survives the hand only if it is hit again.
+We implement both: <b>CLOCK</b> (the proposal's rule) and <b>FIFO-R</b> (the paper's FIFO-Reinsertion). They
+differ in exactly one line of code.</p>
+<h3>3.6 Related operating-system mechanisms</h3>
+<p>Linux keeps active and inactive page lists, a design related to 2Q. Since version 5.4 it also offers
+<code>madvise(MADV_COLD)</code>, with which a process tells the kernel that a range of its pages will not be
+needed soon, so the kernel deactivates them and reclaims them first [15]. FIFO-RD, our extension, does
+something similar automatically: when it sees that a process has moved to a new working set, it marks that
+process's old pages as cold.</p>
+
+<h2>4. Methodology and System Design</h2>
+<h3>A. Overall system architecture</h3>
+
+<p>Figure 1 shows the components. <b>Inputs.</b> Every input is a trace: a CSV file with one memory reference
+per line. Traces come from three sources: the C generator <code>vmgen</code> (seeded synthetic workloads), the
+converter <code>msr_to_trace.py</code> (real MSR Cambridge block traces in the paper authors' binary format),
+or hand-written files such as Belady's anomaly trace. <b>Loader</b> (<code>trace.c</code>). It validates the
+whole file strictly before any simulation, gives every process and every (pid, page) pair a small dense
+integer id, and marks each reference that is the first use of its page. <b>Simulation engine</b>
+(<code>sim.c</code>). It owns the frames and the page table, runs the five policies, handles process
+completion, maintains each process's working-set window, raises warnings, detects phase changes and checks the
+invariants. <b>Command line</b> (<code>main.c</code>). <code>vmsim run</code> runs one policy and prints
+per-process tables, with optional step and warning logs; <code>vmsim compare</code> runs all five policies for
+a list of memory sizes, prints one CSV row per run and checks for Belady's anomaly. <b>Tests</b>
+(<code>test_sim.c</code>) link the loader and engine directly. <b>Analysis</b> (<code>run_experiments.py</code>)
+generates the traces, calls <code>vmsim</code>, averages over seeds and draws every table and chart in this
+report.</p>
+<figure><img src="figures/architecture.svg" alt="Architecture diagram" style="width:86%">
+<figcaption>Figure 1. System architecture. Shaded boxes are C; white boxes are inputs, outputs and Python
+tools. The simulator (dashed) is three C files; the experiments only call its command-line program.</figcaption></figure>
+
+<h3>B. System workflow</h3>
+<p>A run loads the whole trace, then processes the references one at a time, in file order. Figure 2 shows
+what happens for one reference. On a hit, the policy updates its state. On a fault, the page is loaded into
+the lowest free frame or, when memory is full, into a frame freed by evicting a victim; a dirty victim costs
+an eviction write-back. A write marks the page dirty. The process's 20-reference window is then updated, the
+phase-change rule and the warning rule are evaluated, and, if this was the process's last reference, the
+process finishes: its dirty pages are flushed, its frames are freed and it leaves the demand total. At the end,
+the program prints the totals or the CSV rows.</p>
+
+
+<h3>C. Module description</h3>
+<p class="tcap">Table 2. Modules, files and responsibilities (line counts include comments).</p>
+<table>
+  <tr><th>Module</th><th>File(s)</th><th class="n">Lines</th><th>Responsibility</th></tr>
+  <tr><td>Trace loader</td><td>src/trace.c, trace.h</td><td class="n">254</td><td>Strict CSV parsing with
+      line-numbered errors; dense process and page ids through an open-addressing hash table; each process's
+      last reference; first-use marks.</td></tr>
+  <tr><td>Simulation engine</td><td>src/sim.c, sim.h</td><td class="n">528</td><td>Frames, page table,
+      FIFO/LRU queue, Clock hand, five policies, dirty bits and write accounting, process cleanup, working-set
+      windows, demand, warnings, phase changes, FIFO-RD demotion, invariants.</td></tr>
+  <tr><td>Command line</td><td>src/main.c</td><td class="n">237</td><td><code>run</code> and
+      <code>compare</code>, argument checking, frame counts as numbers or percentages, logs, Belady
+      check.</td></tr>
+  <tr><td>Workload generator</td><td>src/gen.c</td><td class="n">167</td><td>Seeded Zipf, shift and phase
+      traces with its own platform-independent random number generator (splitmix64).</td></tr>
+  <tr><td>Unit tests</td><td>tests/test_sim.c</td><td class="n">545</td><td>The proposal's test table,
+      cleanup and Clock hand, invalid inputs, warning and phase rules, FIFO-RD, random traces with invariants
+      after every step.</td></tr>
+  <tr><td>MSR converter</td><td>tools/msr_to_trace.py</td><td class="n">40</td><td>Decompresses a
+      <code>.zst</code> trace and writes one read per record as PID 1.</td></tr>
+  <tr><td>Experiments</td><td>analysis/run_experiments.py</td><td class="n">567</td><td>Generates traces,
+      runs all experiments, writes CSV and Markdown tables and the charts.</td></tr>
+</table>
+
+<figure><img src="figures/workflow.svg" alt="Workflow of one reference" style="width:74%">
+<figcaption>Figure 2. Processing of one reference in <code>sim_step()</code>. Shaded: the phase-change step
+added for FIFO-RD. Metrics for a process's last reference are sampled before its cleanup.</figcaption></figure>
+
+<h3>D. Algorithms and techniques</h3>
+<h4>D.1 Frames and page table</h4>
+<p>Frame <i>f</i> stores the key of the resident page (or &minus;1), a dirty bit, a reference bit and two queue
+links. The page table is one array, <code>where[key]</code>, giving the frame of each page or &minus;1. Because
+the loader turns every (pid, page) pair into a dense key, a lookup is one array access. A fault takes the
+lowest-index free frame; a <code>free_hint</code> index skips the frames known to be full.</p>
+<h4>D.2 FIFO and LRU</h4>
+<p>Both use one doubly linked queue of frames. A loaded page is appended at the tail and the victim is always
+the head. LRU also moves a page to the tail on every hit; FIFO does not. All operations are O(1), which matters
+on the MSR traces with up to 10.6 million references and 7.4 million distinct pages.</p>
+<h4>D.3 The Clock family: CLOCK, FIFO-R and FIFO-RD</h4>
+<p>The frames form a circle with a hand that starts at frame 0. A hit sets the page's bit and leaves the hand
+where it is. On a fault with memory full, the hand clears each 1-bit and advances until it finds a 0-bit
+frame, which is the victim. After every insertion, including into a free frame, the hand moves to the frame
+after the inserted one. The policies differ only in the bit of a newly loaded page and in demotion:</p>
+<p class="tcap">Table 3. The five policies.</p>
+<table>
+  <tr><th>Policy</th><th>Victim</th><th>On a hit</th><th>Bit of a new page</th><th>Extra</th></tr>
+  <tr><td>FIFO</td><td>oldest load</td><td>nothing</td><td>&ndash;</td><td></td></tr>
+  <tr><td>LRU</td><td>least recently used</td><td>move to the recent end</td><td>&ndash;</td><td></td></tr>
+  <tr><td>CLOCK (proposal)</td><td>first 0-bit page from the hand</td><td>set bit</td><td>1</td><td></td></tr>
+  <tr><td>FIFO-R (paper)</td><td>first 0-bit page from the hand</td><td>set bit</td><td>0</td><td></td></tr>
+  <tr><td>FIFO-RD (ours)</td><td>first 0-bit page from the hand</td><td>set bit</td><td>0</td>
+      <td>on a phase change, clear the bits of all of that process's pages</td></tr>
+</table>
+<h4>D.4 Process completion</h4>
+<p>A process becomes active at its first reference and finishes right after its last one. Its dirty pages are
+then flushed and counted as <i>completion flushes</i>, separately from eviction write-backs; its frames are
+freed; FIFO and LRU drop its queue entries; the Clock policies clear the freed frames but keep the hand; and its
+working set leaves the demand total.</p>
+<h4>D.5 Working sets, demand and the thrashing warning</h4>
+<p>Each process keeps a ring buffer of its own last 20 references: the page, whether it faulted and whether it
+was the page's first use. Its working-set size <i>ws</i> is the number of distinct pages in the window, and its
+window fault rate is faults / window length. Total demand D is the sum of <i>ws</i> over active processes. A
+process warns when it has at least 20 references, D &gt; F, and its window fault rate is at least 0.50. This is
+a heuristic for this model, not a real operating-system detector. Because each working set has at most 20
+pages, D &le; 20 &times; (active processes), so with more frames than that the warning cannot fire.</p>
+<h4>D.6 Phase-change detection and FIFO-RD (our contribution)</h4>
+<p><b>The problem.</b> Suppose a process has used pages A for a while, so they all have their bits set, and then
+moves to pages B. FIFO-R loads each B page with bit 0. When the hand next needs a victim, it clears the bits
+of the A pages and spares them, then reaches the B pages that have not been hit yet and evicts them. Lazy
+promotion keeps the dead A pages for one more full lap of the hand, and quick demotion removes the new B pages,
+exactly the wrong way round. LRU does not have this problem, because the A pages stop being recent as soon as
+the process stops using them. This is the mechanism behind the paper's footnote 2. Table 4 shows it on a
+62-reference trace.</p>
+<p><b>Detecting a phase change.</b> We use the working-set window the simulator already keeps. A reference is a
+<i>first use</i> if its (pid, page) has never been referenced before; the loader marks these. The rule is:</p>
+<p style="margin-left:24px"><i>every page in the process's window is new, i.e. first used inside the window
+(first uses = ws), and at least one of them was used twice (ws &lt; window length).</i></p>
+<p>The first condition says the process has left all of its earlier pages behind; the second separates a new
+working set from a scan that touches each page once. A <i>phase change</i> is the moment the rule becomes true
+after it has been false for at least 20 references in a row, so the start of a process and the short flicker
+while a new working set forms do not count. The rule uses only the reference string, so it gives the same
+answer under every policy, and the program reports the count for all of them.</p>
+<p><b>FIFO-RD.</b> At a phase change, FIFO-RD clears the reference bits of every resident page of that process,
+and only that process. Its old pages then get no second chance and are evicted when the hand reaches them, at
+most one lap later instead of up to two. Pages of the new phase that are still in use are hit again and get
+their bits back. The cost is one pass over the frames per phase change, and phase changes are rare (4 to 97 per
+81,250-reference trace in our shift workloads).</p>
+<p class="tcap">Table 4. Worked example (F = 6 frames, one process, all reads). It is also a unit test.</p>
+<table>
+  <tr><th>References</th><th>Pages</th><th>FIFO-R</th><th>FIFO-RD</th></tr>
+  <tr><td>1&ndash;40</td><td>0, 1 alternating</td><td colspan="2">pages 0 and 1 load into frames 0 and 1 and are
+      hit: bits 1</td></tr>
+  <tr><td>41&ndash;59</td><td>10, 11, 12 in a loop</td><td colspan="2">load into frames 2&ndash;4 and are hit:
+      bits 1</td></tr>
+  <tr><td>60</td><td>13 (new)</td><td>loads into frame 5 with bit 0; memory is now full; the hand is at frame
+      0</td><td>same, and the window (references 41&ndash;60) is all new pages with reuse: phase change, all six
+      bits cleared</td></tr>
+  <tr><td>61</td><td>14 (new)</td><td>hand clears the bits of 0, 1, 10, 11, 12 and evicts page 13, the only
+      page with bit 0</td><td>hand evicts page 0 at once (stale, oldest)</td></tr>
+  <tr><td>62</td><td>13</td><td>fault: page 13 was evicted</td><td>hit</td></tr>
+  <tr><td colspan="2">Total faults</td><td>8</td><td>7 (FIFO, LRU and CLOCK also have 7)</td></tr>
+</table>
+
+<h3>E. Design decisions</h3>
+<ul>
+  <li><b>C with plain arrays.</b> The instructor asked for the main implementation in C. Dense integer ids
+      replace hash lookups during simulation; the hash table is used only once, in the loader. A run over the
+      10.6-million-reference usr_2 trace takes about 3.4 s.</li>
+  <li><b>One queue for FIFO and LRU, one hand for the Clock family.</b> The policies share as much code as
+      possible, so that a difference in results comes from the policy rule and not from the implementation.
+      CLOCK and FIFO-R differ in one line, and FIFO-RD adds one function call.</li>
+  <li><b>Strict input checking before simulation.</b> A bad line anywhere rejects the file, so a run never
+      produces partial results from a broken trace.</li>
+  <li><b>First uses computed by the loader.</b> Whether a reference is a page's first use is a fixed property of
+      the trace. An operating system knows the same thing: a page that was never mapped has no page-table
+      entry and is filled with zeros, while an evicted page has a swap entry.</li>
+  <li><b>Detector alternatives.</b> While designing FIFO-RD we tried other triggers in a prototype. A
+      page-fault-frequency trigger (window fault rate well above the process's long-run rate) fired on normal
+      fluctuations of the stationary Zipf workload and made it worse. A count of first uses (at least 14 of the
+      last 20 references) worked on the shift workload but fired on the many new blocks of the MSR traces and
+      lost FIFO-R's advantage over LRU there. Promoting pages that are re-faulted soon after eviction, as Linux's
+      refault detection does, gave small gains but did not remove the stale pages. An &ldquo;oracle&rdquo; that
+      knew the true phase boundaries showed how much a perfect detector could gain; FIFO-RD came close to it.
+      The working-set rule was the only trigger that was both accurate on phase changes and silent on Zipf.</li>
+  <li><b>Demote all of the process's pages.</b> Clearing only the pages outside the current window gave the
+      same results, so we kept the simpler rule. We also tried allowing at most one demotion per process per lap
+      of the hand. It reduced the cost on the prn_0 trace (Section 7.6) but also cut FIFO-RD's gain on the
+      shifting workloads by up to a percentage point, so we kept the version without the limit.</li>
+</ul>
+
+<h3>F. Operating-systems concepts demonstrated</h3>
+<p>Table 5 lists the operating-systems concepts the simulator implements and where each one appears.</p>
+<p class="tcap">Table 5. OS concepts and where they appear.</p>
+<table>
+  <tr><th>Concept</th><th>Where in the simulator</th></tr>
+  <tr><td>Virtual memory, page tables, (pid, page) identity</td><td>dense keys; <code>where[]</code> page table; processes never share pages</td></tr>
+  <tr><td>Demand paging, page faults, page-ins</td><td>a page is loaded on its first reference; every fault is one page-in</td></tr>
+  <tr><td>Physical frames and global replacement</td><td>one shared frame pool; the lowest free frame first; victims from any process</td></tr>
+  <tr><td>Page replacement: FIFO, LRU, Clock, Second Chance</td><td>Section 4.D; Table 3</td></tr>
+  <tr><td>Reference and dirty bits; write-back</td><td>per-frame bits; dirty evictions are write-backs; dirty pages at exit are flushes</td></tr>
+  <tr><td>Belady's anomaly and stack algorithms</td><td>the FIFO check in <code>vmsim compare</code>; LRU never shows it</td></tr>
+  <tr><td>Locality, working sets, phases</td><td>20-reference windows; phase-change rule; shift and phase workloads</td></tr>
+  <tr><td>Thrashing</td><td>the warning heuristic (D &gt; F and a high fault rate)</td></tr>
+  <tr><td>Process termination and resource reclamation</td><td>completion flushes; frames freed; queue and demand updated</td></tr>
+  <tr><td>Memory hints to the kernel (madvise)</td><td>FIFO-RD's demotion is an automatic MADV_COLD</td></tr>
+</table>
+
+<h3>G. Assumptions and constraints</h3>
+<ul>
+  <li>The trace fixes the interleaving of processes; there is no CPU scheduling, timing or real concurrency.
+      Every fault is one page-in, including the first use of a page; zero-fill and copy-on-write are not
+      modelled. Write-backs are synchronous and counted, not timed.</li>
+  <li>Processes never share pages. A process finishes right after its last reference; there is no restart.</li>
+  <li>The window (20 references) and the warning threshold (0.50) are fixed, as in the proposal.</li>
+  <li>The MSR traces in the authors' format have no read/write flag, so they are read-only and have no
+      write-backs. Like the paper, we treat every block as one page and the whole trace as one process.</li>
+  <li>The shift workload gives each new phase fresh pages. Real programs may return to earlier pages; this is
+      discussed in Section 9.</li>
+</ul>
+
+<h2>5. Implementation Details</h2>
+<h3>5.1 Data structures</h3>
+<p>A trace is an array of <code>Ref</code> records (page, pid, dense process index, dense key, operation and
+first-use flag; 24 bytes each) plus per-process and per-key arrays. The simulator state <code>Sim</code> holds
+the frame array, the page table, one <code>Proc</code> record per process (counters, the window ring buffer,
+the warning and phase state), the FIFO/LRU queue head and tail, the hand, and the system totals. Everything is
+allocated once in <code>sim_init()</code> and freed in <code>sim_free()</code>.</p>
+<h3>5.2 Key code</h3>
+<p>The whole difference between CLOCK and FIFO-R is the bit given to a newly loaded page:</p>
+<pre>fr-&gt;ref = (s-&gt;policy == CLOCK);           /* Clock: a load counts as a reference;
+                                             FIFO-R and FIFO-RD: it does not */</pre>
+<p>FIFO-RD adds the phase rule, the detector and the demotion (comments shortened):</p>
+<pre>int sim_new_ws_rule(int win_firsts, int ws, int win_len)
+{
+    return win_len &gt; 0 &amp;&amp; win_firsts == ws &amp;&amp; ws &lt; win_len;
+}
+
+static void demote(Sim *s, int proc)          /* clear the bits of one process's pages */
+{
+    for (int f = 0; f &lt; s-&gt;nframes; f++)
+        if (s-&gt;frames[f].key &gt;= 0 &amp;&amp; s-&gt;t-&gt;key_proc[s-&gt;frames[f].key] == proc)
+            s-&gt;frames[f].ref = 0;
+}
+
+static int detect_phase(Sim *s, int proc)     /* after the window is updated */
+{
+    Proc *p = &amp;s-&gt;procs[proc];
+    int change = 0;
+    if (sim_new_ws_rule(p-&gt;win_firsts, p-&gt;ws, p-&gt;win_len)) {
+        change = (p-&gt;settled &gt;= WINDOW);      /* it was settled, now all new */
+        p-&gt;settled = 0;
+    } else {
+        p-&gt;settled++;
+    }
+    if (change) {
+        p-&gt;phases++;
+        s-&gt;phases++;
+        if (s-&gt;policy == FIFO_RD)
+            demote(s, proc);
+    }
+    return change;
+}</pre>
+<p>The window keeps a running count of first uses, updated in O(1) when a reference enters or leaves it,
+exactly like the running fault count used by the warning.</p>
+<h3>5.3 Command-line interface</h3>
+<p><code>vmsim run -p POLICY -f FRAMES [-l PREFIX] [-c] TRACE</code> prints one row per process (references,
+hits, faults, fault rate, page-ins, eviction write-backs, completion flushes, first warning step, phase
+changes) and a system row, then utilisation, warning time and phase changes. <code>-l</code> writes a per-step
+CSV log and a warning ON/OFF log; <code>-c</code> checks every invariant after every step.
+<code>vmsim compare TRACE F1,F2,...</code> runs all five policies; a frame count may be a percentage of the
+distinct pages, as in the paper. <code>vmgen</code> writes seeded traces. Appendix B lists every option.</p>
+<h3>5.4 Error handling</h3>
+<ul>
+  <li><b>Traces:</b> a missing or wrong header, a wrong field count, a non-positive or non-integer pid, a
+      negative or non-integer page, an operation other than <code>R</code>/<code>W</code>, and blank lines are
+      rejected with the file name and line number, before any simulation. A header-only file is a valid empty
+      trace; a zero-byte file is rejected.</li>
+  <li><b>Arguments:</b> frame counts must be positive integers or percentages in (0, 100]; unknown policies,
+      unknown commands and missing arguments print the usage; the generator rejects non-numeric or out-of-range
+      options. Exit status 2 means bad usage, 1 a failed run.</li>
+  <li><b>Resources:</b> failed allocations and unwritable log files are reported, and everything allocated so
+      far is freed. The tests and the command-line tool run clean under AddressSanitizer and
+      UndefinedBehaviorSanitizer.</li>
+</ul>
+<h3>5.5 Build and test</h3>
+<p>A Makefile builds the three programs with <code>-std=c11 -O2 -Wall -Wextra -pedantic</code> without
+warnings. <code>make test</code> runs the unit tests, <code>make experiments</code> regenerates every result,
+<code>make report</code> prints this report to PDF, and <code>make zip</code> builds the submission archive.</p>
+
+<h2>6. Experimental Setup and Testing Methodology</h2>
+<h3>A. Hardware environment</h3>
+<p>Apple MacBook with an Apple M1 processor (8 cores) and 8 GB of RAM. The simulator is single-threaded.</p>
+<h3>B. Software environment</h3>
+<p>macOS 26.0.1; Apple clang 15.0.0 (C11); GNU Make 3.81; Python 3.14.8 with matplotlib 3.11.2 (analysis
+only); zstd 1.5.7 (to unpack the MSR traces); Google Chrome (to print this report). The C code uses only the
+standard library and POSIX <code>getopt</code>/<code>getline</code>, so it also builds with gcc on Linux.</p>
+<h3>C. Test inputs and workloads</h3>
+<p class="tcap">Table 6. Workloads. All synthetic traces use seeds 11, 23 and 47 and are saved in
+<code>traces/</code>; <code>results/workloads.csv</code> records the exact command for each.</p>
+<table>
+  <tr><th>Workload</th><th>Description</th><th class="n">References</th><th class="n">Distinct pages</th></tr>
+  <tr><td>Zipf</td><td>4 processes, 1,000 pages each, Zipf skew &alpha; = 0.9, 30% writes; process <i>i</i>
+      issues 25,000 &minus; <i>i</i>&middot;3,125 references, round-robin, so they finish at different times.
+      Like the paper's skewed block and web traces.</td><td class="n">81,250</td><td class="n">3,977&ndash;3,980</td></tr>
+  <tr><td>Shift, k phases</td><td>Same as Zipf, but each process moves its whole working set to 1,000 fresh
+      pages k times (k = 2, 5, 10, 25). A VM-like workload with sudden phase changes. k = 1 is the Zipf
+      trace.</td><td class="n">81,250</td><td class="n">7,607&ndash;33,946</td></tr>
+  <tr><td>Phase</td><td>The proposal's changing-locality trace: one process, 80 references over pages 0&ndash;1,
+      160 cycling over pages 0&ndash;(w&minus;1), 80 over pages 0&ndash;1, all reads; w = 3&hellip;16.</td>
+      <td class="n">320</td><td class="n">w</td></tr>
+  <tr><td>MSR hm_0</td><td>Real block trace, hardware monitoring server [2]</td><td class="n">3,993,316</td><td class="n">439,187</td></tr>
+  <tr><td>MSR prn_0</td><td>Real block trace, print server</td><td class="n">5,585,886</td><td class="n">711,385</td></tr>
+  <tr><td>MSR proj_0</td><td>Real block trace, project directories</td><td class="n">4,224,524</td><td class="n">286,228</td></tr>
+  <tr><td>MSR usr_2</td><td>Real block trace, user home directories</td><td class="n">10,570,046</td><td class="n">7,374,757</td></tr>
+  <tr><td>MSR web_2</td><td>Real block trace, web server</td><td class="n">5,175,368</td><td class="n">1,321,270</td></tr>
+  <tr><td>Belady</td><td>1,2,3,4,1,2,5,1,2,3,4,5 (the classic anomaly trace)</td><td class="n">12</td><td class="n">5</td></tr>
+</table>
+<p>Memory sizes follow the paper: 0.1% and 10% of the distinct pages, plus 1%, and 0.03&ndash;10% for the
+hm_0 curve; the proposal's 2, 3, 4 and 8 frames; and, for the footnote-2 study, F = 100 to 3,000 frames, where
+one phase of all four processes is 4,000 pages.</p>
+<h3>D. Test scenarios</h3>
+<p>Testing combines hand-calculated unit tests, randomised stress tests and the experiments. Table 7 groups
+the scenarios into normal, boundary, error and stress cases.</p>
+<p class="tcap">Table 7. Test scenarios. Details and expected-versus-actual results are in Appendix A.</p>
+<table>
+  <tr><th>Kind</th><th>Scenarios</th></tr>
+  <tr><td>Normal</td><td>Hand-calculated hit, fault, write-back and flush counts for every case in the
+      proposal's test table, under every policy that applies; Clock bits and hand step by step; separate page
+      identities of two processes; the FIFO-RD worked example; detection of a known phase change.</td></tr>
+  <tr><td>Boundary</td><td>One frame; an empty (header-only) trace; warning rule at 19 vs 20 references,
+      D = F vs D &gt; F, fault rate 0.45 vs 0.50; phase rule with one page used before the window, a pure
+      scan, and the smallest case; a process's start; freed frames reused in order.</td></tr>
+  <tr><td>Error</td><td>Zero-byte file, wrong or reordered header, too few or too many fields, pid 0, &minus;1
+      or text, page &minus;3 or 2.5, operation X or r, blank data line; frame count 0, &minus;2, 2.5, text or
+      empty; unknown policy; bad generator options.</td></tr>
+  <tr><td>Stress and invariants</td><td>20 random multi-process traces (10 of them with shifting working sets)
+      &times; 5 policies &times; 5 frame counts, with every invariant checked after every reference; full runs
+      with <code>-c</code> on the synthetic traces; sanitizer builds.</td></tr>
+  <tr><td>Experiments</td><td>The replication, the footnote-2 study, detector accuracy and the warning onset,
+      on the workloads of Table 6.</td></tr>
+</table>
+<h3>E. Evaluation metrics</h3>
+<ul>
+  <li><b>Fault rate</b> = faults / references, the paper's miss ratio. System rates use total counts, not
+      averages of process rates.</li>
+  <li><b>Fault-rate reduction vs FIFO</b> = (rate<sub>FIFO</sub> &minus; rate<sub>policy</sub>) /
+      rate<sub>FIFO</sub>, the paper's metric; and <b>change vs LRU</b>, defined the same way with LRU as the
+      base. Positive means fewer faults.</li>
+  <li><b>Head-to-head wins:</b> in how many runs a policy has a lower fault rate than LRU (the paper's
+      Fig. 2 statistic).</li>
+  <li><b>Page-ins, eviction write-backs, completion flushes</b>, counted separately.</li>
+  <li><b>Frame utilisation</b> (mean and peak of occupied/F), <b>warning steps</b> and <b>warning onset</b>.</li>
+  <li><b>Detector accuracy:</b> real phase changes found, missed, false alarms and delay. For the shift
+      traces the true phase of a reference is page / 1,000.</li>
+</ul>
+<h3>F. Reproducibility</h3>
+<p>Every number in this report comes from <code>make experiments</code> (about 2 minutes on the machine
+above), which writes <code>results/results.md</code>, the CSV files and the figures. The generator uses its
+own random number generator, so the same seed gives the same trace on every machine; the generated traces are
+also committed. The five MSR traces are committed in compressed form and converted on the first run. The
+commands for every figure and table are listed in the README and in Appendix B.</p>
+
+<h2>7. Results</h2>
+<h3>7.1 Correctness</h3>
+<p>All 679 test checks pass (Appendix A). Every case of the proposal's test table gives the hand-calculated
+counts under every policy, including the cleanup test with the Clock hand followed step by step. The random
+stress tests found no invariant violation in 500 runs, in which FIFO-RD demoted pages 800 times. The worked
+example of Table 4 gives 8 faults for FIFO-R and 7 for every other policy, and the test checks that FIFO-R
+evicts page 13 while FIFO-RD evicts page 0. The comparison flags Belady's anomaly on its trace (FIFO: 9 faults
+with 3 frames, 10 with 4). CLOCK shows the same anomaly there, while LRU, FIFO-R and FIFO-RD go from 10 to 8
+faults (Appendix C).</p>
+<h3>7.2 Validation against the paper</h3>
+<p>On MSR hm_0 with a cache of 0.1% of the distinct pages (439 frames), our LRU fault rate is 0.5263
+(2,101,742 faults in 3,993,316 references). The paper's Table 2 reports 0.5263, an exact match (Figure 3).
+This shows that our simulator, our trace conversion and our definition of cache size match the paper's.</p>
+<figure><img src="../results/figures/fig_msr_hm0.png" alt="MSR hm_0 fault rate vs cache size" style="width:66%">
+<figcaption>Figure 3. MSR hm_0: fault rate against cache size. The cross is the paper's LRU value at 0.1%.
+FIFO-R (yellow) is hidden under FIFO-RD (pink): they differ by at most 0.0014.</figcaption></figure>
+<h3>7.3 Replication of the main result</h3>
+<p>Figure 4 shows the paper's metric for the three workload families, and Tables 8 and 9 give the numbers.
+On Zipf, FIFO-R reduces the fault rate relative to FIFO by 3.79% at 1% and 11.85% at 10%, against 2.29% and
+9.40% for LRU, and it beats LRU in all 9 Zipf runs (Table 10). On the MSR traces FIFO-R has a lower fault rate
+than LRU on hm_0, proj_0 and usr_2 at every size, and on prn_0 at 10%; LRU wins on prn_0 at 0.1% and 1%. On
+web_2 almost every block is used only once (fault rate above 99%), so all policies tie. This matches the
+paper's finding that FIFO-Reinsertion wins on most, but not all, traces. FIFO is the worst policy everywhere.
+At 0.1% of Zipf (4 frames) every policy faults on almost every reference, so the differences are tiny.</p>
+<figure><img src="../results/figures/fig_replication.png" alt="Fault-rate reduction vs FIFO" style="width:100%">
+<figcaption>Figure 4. Fault-rate reduction relative to FIFO (higher is better). Left and right: mean of 3 seeds,
+error bars are the sample standard deviation (very small). Middle: mean over the five MSR traces (no error
+bars, because the spread is between different traces; see Table 9). Right: the shift workload with 10 phases
+per process.</figcaption></figure>
+<p class="tcap">Table 8. Fault rate on the synthetic workloads (mean &plusmn; SD over 3 seeds).</p>
+<table class="small">
+  <tr><th>Workload</th><th>Size (frames)</th><th class="n">FIFO</th><th class="n">LRU</th><th class="n">CLOCK</th><th class="n">FIFO-R</th><th class="n">FIFO-RD</th></tr>
+  <tr><td>Zipf</td><td>1% (40)</td><td class="n">0.8690 &plusmn; .0007</td><td class="n">0.8491 &plusmn; .0006</td><td class="n">0.8588 &plusmn; .0008</td><td class="n">0.8361 &plusmn; .0008</td><td class="n">0.8361 &plusmn; .0008</td></tr>
+  <tr><td>Zipf</td><td>10% (398)</td><td class="n">0.5499 &plusmn; .0008</td><td class="n">0.4982 &plusmn; .0010</td><td class="n">0.5118 &plusmn; .0008</td><td class="n">0.4847 &plusmn; .0006</td><td class="n">0.4847 &plusmn; .0006</td></tr>
+  <tr><td>Shift, k = 10</td><td>0.1% (23)</td><td class="n">0.9141 &plusmn; .0002</td><td class="n">0.9044 &plusmn; .0005</td><td class="n">0.9091 &plusmn; .0003</td><td class="n">0.8968 &plusmn; .0002</td><td class="n">0.8969 &plusmn; .0002</td></tr>
+  <tr><td>Shift, k = 10</td><td>1% (231)</td><td class="n">0.6483 &plusmn; .0009</td><td class="n">0.6011 &plusmn; .0014</td><td class="n">0.6148 &plusmn; .0017</td><td class="n">0.5870 &plusmn; .0012</td><td class="n">0.5867 &plusmn; .0012</td></tr>
+  <tr><td>Shift, k = 10</td><td>10% (2,307)</td><td class="n">0.2917 &plusmn; .0011</td><td class="n">0.2873 &plusmn; .0010</td><td class="n">0.2868 &plusmn; .0011</td><td class="n">0.2923 &plusmn; .0007</td><td class="n">0.2861 &plusmn; .0009</td></tr>
+</table>
+<p class="tcap">Table 9. Fault rate on the five MSR traces (single real traces; lowest in each row in bold).</p>
+<table class="small">
+  <tr><th>Trace</th><th>Size (frames)</th><th class="n">FIFO</th><th class="n">LRU</th><th class="n">CLOCK</th><th class="n">FIFO-R</th><th class="n">FIFO-RD</th><th class="n">Phase changes</th></tr>
+  <tr><td>hm_0</td><td>0.1% (439)</td><td class="n">0.5463</td><td class="n">0.5263</td><td class="n">0.5297</td><td class="n"><b>0.5227</b></td><td class="n">0.5228</td><td class="n" rowspan="3">112</td></tr>
+  <tr><td>hm_0</td><td>1% (4,392)</td><td class="n">0.4451</td><td class="n">0.4287</td><td class="n">0.4330</td><td class="n"><b>0.4249</b></td><td class="n">0.4254</td></tr>
+  <tr><td>hm_0</td><td>10% (43,919)</td><td class="n">0.3340</td><td class="n">0.3188</td><td class="n">0.3231</td><td class="n"><b>0.3147</b></td><td class="n">0.3161</td></tr>
+  <tr><td>prn_0</td><td>0.1% (711)</td><td class="n">0.3957</td><td class="n"><b>0.3804</b></td><td class="n">0.3837</td><td class="n">0.3817</td><td class="n">0.3822</td><td class="n" rowspan="3">5,747</td></tr>
+  <tr><td>prn_0</td><td>1% (7,114)</td><td class="n">0.3339</td><td class="n"><b>0.3253</b></td><td class="n">0.3278</td><td class="n">0.3268</td><td class="n">0.3283</td></tr>
+  <tr><td>prn_0</td><td>10% (71,139)</td><td class="n">0.2403</td><td class="n">0.2310</td><td class="n">0.2346</td><td class="n"><b>0.2285</b></td><td class="n">0.2349</td></tr>
+  <tr><td>proj_0</td><td>0.1% (286)</td><td class="n">0.7853</td><td class="n">0.7748</td><td class="n">0.7763</td><td class="n"><b>0.7730</b></td><td class="n"><b>0.7730</b></td><td class="n" rowspan="3">32</td></tr>
+  <tr><td>proj_0</td><td>1% (2,862)</td><td class="n">0.5596</td><td class="n">0.5235</td><td class="n">0.5349</td><td class="n"><b>0.5134</b></td><td class="n"><b>0.5134</b></td></tr>
+  <tr><td>proj_0</td><td>10% (28,623)</td><td class="n">0.2631</td><td class="n">0.2375</td><td class="n">0.2442</td><td class="n"><b>0.2348</b></td><td class="n">0.2355</td></tr>
+  <tr><td>usr_2</td><td>0.1% (7,375)</td><td class="n">0.8692</td><td class="n">0.8638</td><td class="n">0.8652</td><td class="n"><b>0.8623</b></td><td class="n">0.8625</td><td class="n" rowspan="3">83</td></tr>
+  <tr><td>usr_2</td><td>1% (73,748)</td><td class="n">0.8315</td><td class="n">0.8290</td><td class="n">0.8293</td><td class="n"><b>0.8273</b></td><td class="n">0.8276</td></tr>
+  <tr><td>usr_2</td><td>10% (737,476)</td><td class="n">0.7538</td><td class="n">0.7533</td><td class="n">0.7542</td><td class="n"><b>0.7525</b></td><td class="n">0.7530</td></tr>
+  <tr><td>web_2</td><td>0.1% / 1% / 10%</td><td class="n" colspan="5" style="text-align:center">all policies 0.9964 / 0.9962 / 0.9929 (almost every block is used once)</td><td class="n">2</td></tr>
+</table>
+<p class="tcap">Table 10. Runs in which a policy has a lower fault rate than LRU (the paper's Fig. 2 statistic).</p>
+<table class="small">
+  <tr><th>Workload</th><th>Size</th><th class="n">CLOCK</th><th class="n">FIFO-R</th><th class="n">FIFO-RD</th></tr>
+  <tr><td>Zipf (3 seeds)</td><td>0.1% / 1% / 10%</td><td class="n">0 / 0 / 0 of 3</td><td class="n">3 / 3 / 3 of 3</td><td class="n">3 / 3 / 3 of 3</td></tr>
+  <tr><td>MSR (5 traces)</td><td>0.1% / 1% / 10%</td><td class="n">0 / 0 / 0 of 5</td><td class="n">4 / 4 / 5 of 5</td><td class="n">4 / 4 / 4 of 5</td></tr>
+  <tr><td>Shift, k = 10 (3 seeds)</td><td>0.1% / 1% / 10%</td><td class="n">0 / 0 / 3 of 3</td><td class="n">3 / 3 / 0 of 3</td><td class="n">3 / 3 / 3 of 3</td></tr>
+</table>
+<p class="small">(web_2 is counted as a win when a policy is lower than LRU in the fifth decimal place.)</p>
+
+<h3>7.4 The insertion bit decides the result</h3>
+<p>CLOCK and FIFO-R differ only in the bit of a newly loaded page, yet CLOCK never beats LRU on Zipf or MSR
+(0 of 24 runs) while FIFO-R beats it in 22 of 24. With bit 1 on loading, a page that is never used again
+survives one full lap of the hand; with bit 0, it is evicted on the first pass. This is the paper's quick
+demotion, and it shows that &ldquo;Clock&rdquo; must be specified precisely: the operating-system convention
+in our proposal is not the algorithm the paper evaluates.</p>
+
+<h3>7.5 Footnote 2: shifting working sets</h3>
+<p>Figure 5 (left) maps FIFO-R against LRU over the number of phases per process and the memory size. With no
+shifts (k = 1) FIFO-R wins everywhere, as in the paper. With shifts, it loses in 7 of the 30 settings, all with
+large memory: by 1.4&ndash;2.6% in four of them (k = 2, F = 3,000; k = 5, F = 2,000 and 3,000; k = 10, F = 2,000)
+and by less than 1% in the other three. In the replication table the same effect makes FIFO-R about as bad as
+FIFO on the shift workload at 10% (0.2923 against 0.2917, a gap smaller than the spread between seeds; Table 8).
+This confirms the paper's guess, but only for part of the space: with small memory FIFO-R still wins by about
+2%.</p>
+<p>The pattern follows from the mechanism in Section 4.D.6. Stale pages survive up to one extra lap of the hand,
+and a lap takes F page loads. With F = 3,000 frames and a fault rate near 0.2, a lap lasts about 15,000
+references, while a process's phase in the k = 5 workload lasts about 20,000 references of the whole system.
+The stale pages therefore occupy memory for a large part of the next phase. With small F, a lap is short and
+the stale pages leave quickly. With very many phases and large F (k = 25, F &ge; 2,000), every policy holds
+all the live pages and only first-use faults remain, so all policies tie.</p>
+<figure><img src="../results/figures/fig_footnote2_map.png" alt="Footnote 2 heat maps" style="width:100%">
+<figcaption>Figure 5. Change in fault rate relative to LRU, in percent (blue: fewer faults than LRU; red: more),
+mean of 3 seeds. Rows: working-set phases per process (1 = no shift). Columns: memory size in frames; one phase
+of all four processes is 4,000 pages. Left: the paper's FIFO-R. Right: our FIFO-RD.</figcaption></figure>
+
+<h3>7.6 FIFO-RD</h3>
+<p><b>On shifting working sets.</b> Figure 5 (right) shows FIFO-RD on the same traces. In the 6 settings
+without phase changes it is identical to FIFO-R, because the detector never fires. Of the 7 settings where
+FIFO-R lost, FIFO-RD wins against LRU in 5: +3.90% at k = 2, F = 3,000 (FIFO-R: &minus;1.58%), +2.41% and
++1.29% at k = 5, +0.52% at k = 10, F = 2,000, and +0.53% at k = 25, F = 1,000. In the other two it is within
+0.12% of LRU (k = 10, F = 3,000) or equal to it (k = 25, F = 2,000). In both, all policies are at the
+compulsory-miss floor; at k = 10, F = 3,000, seed 11, the minimum possible fault rate is 0.2840, LRU has 0.2842
+and FIFO-RD 0.2846, so FIFO-RD removes about 80% of FIFO-R's avoidable faults (0.2867). In no setting is FIFO-RD
+more than 0.05 percentage points worse than FIFO-R. On the replication's shift workload at 10% it is the best
+of all five policies (0.2861, Table 8), and it beats LRU in all 9 of those runs (Table 10).</p>
+<p><b>Detector accuracy.</b> Table 11 compares the detected phase changes with the real ones. The rule finds
+448 of the 456 real changes (98%) with 8 false alarms, and none on the Zipf traces. It fires 20 references
+after a change in the median case, the time the window needs to fill with the new phase.</p>
+<p class="tcap">Table 11. Phase-change detection on the shift traces (3 seeds per row; 4 processes).</p>
+<table class="small">
+  <tr><th>Phases per process</th><th class="n">Real changes</th><th class="n">Found</th><th class="n">Missed</th><th class="n">False alarms</th><th class="n">Median delay (refs)</th><th class="n">Max delay (refs)</th></tr>
+  <tr><td>1 (Zipf)</td><td class="n">0</td><td class="n">0</td><td class="n">0</td><td class="n">0</td><td class="n">&ndash;</td><td class="n">&ndash;</td></tr>
+  <tr><td>2</td><td class="n">12</td><td class="n">12</td><td class="n">0</td><td class="n">0</td><td class="n">20</td><td class="n">22</td></tr>
+  <tr><td>5</td><td class="n">48</td><td class="n">47</td><td class="n">1</td><td class="n">1</td><td class="n">20</td><td class="n">22</td></tr>
+  <tr><td>10</td><td class="n">108</td><td class="n">105</td><td class="n">3</td><td class="n">4</td><td class="n">20</td><td class="n">22</td></tr>
+  <tr><td>25</td><td class="n">288</td><td class="n">284</td><td class="n">4</td><td class="n">3</td><td class="n">20</td><td class="n">80</td></tr>
+</table>
+<p><b>On the paper's workloads.</b> On Zipf the detector never fires, so FIFO-RD equals FIFO-R exactly. On the
+real traces, which are single streams, it fires 2 to 112 times on four of them, and FIFO-RD stays within 0.5% of
+FIFO-R at every size (Table 9). The exception is prn_0, a print server. Its single stream keeps writing new
+spool data and reading it back, which the rule sees as a new working set 5,747 times. Each time FIFO-RD clears
+every bit in the cache. The cost is small at 0.1% and 1% (0.14% and 0.45%), but at 10% FIFO-RD's fault rate is
+2.8% above FIFO-R's and 1.7% above LRU's. Section 8 discusses why.</p>
+
+<h3>7.7 Write traffic</h3>
+<p>Counting page-ins, eviction write-backs and completion flushes separately (review item 5) shows something
+the fault rate hides. On the shift workload at 10% (Table 12), FIFO-R has the fewest eviction write-backs but
+the most completion flushes: it keeps more dirty pages resident until their process exits, so it delays writes
+rather than avoiding them. Adding both kinds of writes, FIFO-RD writes the least, and it also has the fewest
+page-ins.</p>
+<p class="tcap">Table 12. Disk traffic on the shift workload (k = 10) at 10% (2,307 frames), mean of 3 seeds.</p>
+<table class="small">
+  <tr><th>Policy</th><th class="n">Page-ins</th><th class="n">Eviction write-backs</th><th class="n">Completion flushes</th><th class="n">All writes</th></tr>
+  <tr><td>FIFO</td><td class="n">23,697</td><td class="n">9,474</td><td class="n">2,098</td><td class="n">11,572</td></tr>
+  <tr><td>LRU</td><td class="n">23,346</td><td class="n">9,172</td><td class="n">2,130</td><td class="n">11,302</td></tr>
+  <tr><td>CLOCK</td><td class="n">23,302</td><td class="n">9,230</td><td class="n">2,105</td><td class="n">11,335</td></tr>
+  <tr><td>FIFO-R</td><td class="n">23,753</td><td class="n">9,025</td><td class="n">2,319</td><td class="n">11,344</td></tr>
+  <tr><td>FIFO-RD</td><td class="n">23,242</td><td class="n">9,130</td><td class="n">2,159</td><td class="n">11,289</td></tr>
+</table>
+
+<h3>7.8 Working sets and the thrashing warning</h3>
+<p>On the proposal's changing-locality trace with F = 4 (Figure 6), the working set is 2 pages in phase 1 and
+there is no warning. In the 8-page phase every reference faults; the warning turns on 12 references into the
+phase and clears 13 references into phase 3, before the required 20. Across middle-phase working sets
+(Figure 7) there is never a warning while D &le; F (3 or 4 pages). Above that, the warning turns on after 12
+references for FIFO, LRU and CLOCK, a delay set by the 20-reference window rather than the working-set size.
+FIFO-R and FIFO-RD are later at 5 and 6 pages (16 and 14 references), because they evict newly loaded pages
+first, so pages 0 and 1, hit in phase 1, stay resident and give a few extra hits. As noted in Section 4.D.5,
+the warning cannot fire on the MSR runs, the 10% runs or the shift runs at 1%, because there F exceeds 20
+&times; the number of active processes; zero warning steps there does not mean there was no thrashing.</p>
+<figure><img src="../results/figures/fig_phase_timeline.png" alt="Phase workload timeline" style="width:72%">
+<figcaption>Figure 6. Changing-locality trace, LRU, F = 4: working-set size (top) and window fault rate
+(bottom). Shaded: warning on. Vertical lines: the phase changes at references 80 and 240.</figcaption></figure>
+<figure><img src="../results/figures/fig_warning_onset.png" alt="Warning onset" style="width:62%">
+<figcaption>Figure 7. References into the middle phase until the warning turns on, by its working-set size
+(F = 4). Markers are offset sideways so that equal values stay visible.</figcaption></figure>
+
+<h3>7.9 Simulator performance</h3>
+<p>The simulator processes the 10.6-million-reference usr_2 trace with 737,476 frames in about 3.4 s and the
+4-million-reference hm_0 trace in about 1.3 s, including loading. The complete set of experiments, 820
+simulation runs, takes about 2 minutes.</p>
+
+<h2>8. Discussion</h2>
+<p><b>Why FIFO-R wins on the paper's workloads.</b> Skewed block and web workloads contain many pages that are
+used once. Quick demotion evicts them on the hand's first pass, while LRU keeps each one until it drifts to the
+end of the list. Lazy promotion costs nothing on a hit. Our replication confirms both the result and its cause:
+the operating-system Clock, which loads pages with bit 1, gives up quick demotion and loses to LRU.</p>
+<p><b>Why it loses with shifting working sets.</b> The same two properties work against FIFO-R when a process
+moves to new pages. Lazy promotion keeps the old pages, whose bits were set in the old phase, and quick
+demotion removes the new pages before they are hit. The damage grows with the length of a lap (more memory) and
+with the number of phase changes. This explains why footnote 2 is right only for large memory, and why the
+paper, whose traces are single streams without such phases, did not see it.</p>
+<p><b>Why FIFO-RD works.</b> FIFO-RD keeps FIFO-R unchanged until it has evidence that a process has moved on,
+and then removes only that process's protection. It needs one piece of information that a virtual-memory system
+has and a block cache does not: which process each page belongs to. On the shift workloads this makes it better
+than both FIFO-R and LRU in most settings. In operating-system terms, it is an automatic version of <code>madvise(MADV_COLD)</code>,
+driven by Denning's working set.</p>
+<p><b>When it does not work.</b> On a block trace the whole server is one stream, so the per-process assumption
+fails. On prn_0 the rule fires every 1,000 references on average. Each demotion clears every bit in the cache,
+so at 10% the bit no longer means &ldquo;used in the last lap&rdquo; but &ldquo;used since the last
+demotion&rdquo;. FIFO-RD then behaves more like FIFO. In a real system with many processes, a demotion would
+affect only one of them. For a shared-server page cache we therefore recommend FIFO-RD for per-process
+(virtual-memory) replacement and plain FIFO-R for a cache in front of a single merged block stream.</p>
+<p><b>Answer to the research questions.</b> Q1: yes, FIFO-Reinsertion beats LRU on Zipf and on most of the
+MSR traces, and our hm_0 result equals the paper's. Q2: partly. With phase changes and large memory it loses to
+LRU by up to 2.6%. Q3: yes for per-process workloads. FIFO-RD turns that loss into a win in 5 of 7 settings, comes
+within 0.12% of LRU in the other 2 (where every policy is at the compulsory-miss floor), and costs nothing when
+there are no phase changes. Its one weakness is a single merged stream with
+frequent new data.</p>
+<p><b>Threats to validity.</b> The VM workloads are synthetic: each phase uses fresh pages with Zipf popularity.
+The MSR traces are read-only and treat each block as a page. We use five real traces, not the paper's 5,307, so
+we reproduce the direction of the result rather than its exact percentages. The window of 20 references comes
+from the proposal and was not tuned; a different window would change the detection delay.</p>
+
+<h2>9. Limitations and Future Improvements</h2>
+<ul>
+  <li><b>Real virtual-memory traces.</b> Our phase workloads are synthetic. Page-level traces of real programs,
+      for example collected with a binary-instrumentation tool, would test FIFO-RD on phases that partly
+      overlap and on processes that return to earlier pages, where the rule fires less often.</li>
+  <li><b>Smarter demotion for merged streams.</b> Limiting demotion to once per lap of the hand removes most of
+      the prn_0 cost but also part of the gain on the shift workloads. A rule that adapts this limit, or one
+      that demotes only the pages untouched since the previous phase change, could serve both.</li>
+  <li><b>An OPT baseline.</b> Belady's MIN would show how far each policy is from optimal.</li>
+  <li><b>Configurable window and threshold</b> for the warning and the phase rule, and a sweep over the number
+      of processes for a fixed F, as planned optionally in Phase 2.</li>
+  <li><b>Timing.</b> Modelling the time of page-ins and write-backs would turn fault counts into run times
+      and let the warning be checked against real slowdowns.</li>
+  <li><b>The paper's own proposal.</b> Its QD-LP-FIFO (later S3-FIFO) adds a small probationary queue. Testing
+      it on shifting working sets, alone and with phase demotion, is a natural next step.</li>
+</ul>
+
+<h2>10. Conclusion</h2>
+<p>We built and tested a multi-process virtual-memory simulator in C for a shared-server page cache, and used
+it to replicate the HotOS 2023 result that FIFO-Reinsertion beats LRU. Our LRU result on the paper's MSR hm_0
+trace matches its published value exactly, and FIFO-Reinsertion beats LRU on Zipf workloads and on most of five
+real traces. We showed that the result depends on one detail, the bit given to a newly loaded page. We then
+tested the paper's open question for virtual memory. FIFO-Reinsertion does lose to LRU when processes change
+working sets often and memory is large, because reference bits from the old phase protect dead pages. FIFO-RD,
+our extension, detects a phase change from the process's working-set window and demotes that process's pages.
+It finds 98% of phase changes, beats LRU in five of the seven settings where FIFO-Reinsertion lost and comes
+within 0.12% of it in the other two, and costs nothing when there are no phase changes. Its limit is a single merged stream with constantly new data, such as a print server's
+block trace. Together, the results suggest that a cheap clock with cache-style insertion, plus one bit of
+working-set information per process, is a strong default for a shared server's page cache.</p>
+
+<h2>References</h2>
+<div class="refs">
+<p>[1] J. Yang, Z. Qiu, Y. Zhang, Y. Yue, K. V. Rashmi. FIFO can be Better than LRU: the Power of Lazy
+Promotion and Quick Demotion. In <i>Proc. HotOS '23</i>, pp. 70&ndash;79, ACM, 2023.
+doi:10.1145/3593856.3595887</p>
+<p>[2] D. Narayanan, A. Donnelly, A. Rowstron. Write Off-Loading: Practical Power Management for Enterprise
+Storage. In <i>Proc. USENIX FAST '08</i>, 2008. Traces: SNIA IOTTA trace set 388 (MSR Cambridge); copies
+used: ftp.pdl.cmu.edu/pub/datasets/twemcacheWorkload/cacheDatasets/msr/</p>
+<p>[3] P. J. Denning. The Working Set Model for Program Behavior. <i>Communications of the ACM</i> 11(5):323&ndash;333,
+1968.</p>
+<p>[4] P. J. Denning. Thrashing: Its Causes and Prevention. In <i>Proc. AFIPS Fall Joint Computer Conference</i>,
+pp. 915&ndash;922, 1968.</p>
+<p>[5] L. A. Belady. A Study of Replacement Algorithms for a Virtual-Storage Computer. <i>IBM Systems Journal</i>
+5(2):78&ndash;101, 1966.</p>
+<p>[6] L. A. Belady, R. A. Nelson, G. S. Shedler. An Anomaly in Space-Time Characteristics of Certain Programs
+Running in a Paging Machine. <i>Communications of the ACM</i> 12(6):349&ndash;353, 1969.</p>
+<p>[7] F. J. Corbat&oacute;. A Paging Experiment with the Multics System. In <i>In Honor of Philip M. Morse</i>,
+MIT Press, 1969.</p>
+<p>[8] R. W. Carr, J. L. Hennessy. WSCLOCK: A Simple and Effective Algorithm for Virtual Memory Management.
+In <i>Proc. SOSP '81</i>, pp. 87&ndash;95, ACM, 1981.</p>
+<p>[9] W. W. Chu, H. Opderbeck. The Page Fault Frequency Replacement Algorithm. In <i>Proc. AFIPS Fall Joint
+Computer Conference</i>, 1972.</p>
+<p>[10] A. Silberschatz, P. B. Galvin, G. Gagne. <i>Operating System Concepts</i>, 10th ed. Wiley, 2018.
+Chapter 10, Virtual Memory.</p>
+<p>[11] T. Johnson, D. Shasha. 2Q: A Low Overhead High Performance Buffer Management Replacement Algorithm.
+In <i>Proc. VLDB '94</i>, 1994.</p>
+<p>[12] N. Megiddo, D. S. Modha. ARC: A Self-Tuning, Low Overhead Replacement Cache. In <i>Proc. USENIX
+FAST '03</i>, 2003.</p>
+<p>[13] J. Yang, Y. Zhang, Z. Qiu, Y. Yue, K. V. Rashmi. FIFO Queues are All You Need for Cache Eviction.
+In <i>Proc. SOSP '23</i>, ACM, 2023.</p>
+<p>[14] A. S. Tanenbaum, H. Bos. <i>Modern Operating Systems</i>, 4th ed. Pearson, 2015. Chapter 3, Memory
+Management.</p>
+<p>[15] The Linux man-pages project. madvise(2): MADV_COLD (since Linux 5.4).</p>
+</div>
+
+<h2 class="pb">Appendix A. Test cases: expected and actual results</h2>
+<p>Notation: &ldquo;0R&rdquo; is page 0 read by PID 1. H = hits, M = faults, E = eviction write-backs,
+C = completion flushes; counts cover the whole trace, including cleanup. &ldquo;Actual&rdquo; is the output of
+<code>make test</code>, which prints one line per case and fails if any count differs.</p>
+<p class="tcap">Table A1. The proposal's test table and the FIFO-RD cases.</p>
+<table class="small">
+  <tr><th>Case</th><th>Trace or input</th><th>F</th><th>Expected</th><th>Actual</th><th>Result</th></tr>
+  <tr><td>One frame, clean eviction</td><td>0R 1R 0R</td><td>1</td><td>All: H=0 M=3 E=0 C=0</td><td>same, all 5 policies</td><td>pass</td></tr>
+  <tr><td>Repeated page</td><td>0R 0W 0R</td><td>1</td><td>All: H=2 M=1 E=0 C=1</td><td>same, all 5</td><td>pass</td></tr>
+  <tr><td>Dirty eviction</td><td>0W 1R</td><td>1</td><td>All: H=0 M=2 E=1 C=0</td><td>same, all 5</td><td>pass</td></tr>
+  <tr><td>FIFO vs LRU</td><td>0R 1R 0R 2R 0R</td><td>2</td><td>FIFO: H=1 M=4; LRU: H=2 M=3</td><td>same</td><td>pass</td></tr>
+  <tr><td>Clock bits and hand</td><td>0R 1R 0R 2R 1R</td><td>2</td><td>CLOCK: H=2 M=3; before 2R bits [1,1], hand 0; after: bits [1,0], hand 1; final 1R sets bit 1</td><td>same (checked step by step)</td><td>pass</td></tr>
+  <tr><td>FIFO-R, same trace</td><td>0R 1R 0R 2R 1R</td><td>2</td><td>FIFO-R and FIFO-RD: H=1 M=4</td><td>same</td><td>pass</td></tr>
+  <tr><td>Separate page identities</td><td>(1,0,R) (2,0,R) (1,0,R) (2,0,R)</td><td>2</td><td>All: H=2 M=2; each PID 1 fault, 1 hit</td><td>same</td><td>pass</td></tr>
+  <tr><td>Completion and reuse</td><td>(1,0,W) (2,0,R)</td><td>1</td><td>All: M=2 E=0 C=1</td><td>same</td><td>pass</td></tr>
+  <tr><td>FIFO anomaly</td><td>1,2,3,4,1,2,5,1,2,3,4,5</td><td>3 / 4</td><td>FIFO: 9 faults / 10 faults; comparison flags it</td><td>same; flagged</td><td>pass</td></tr>
+  <tr><td>Cleanup and Clock hand (review item 4)</td><td>(1,0,W)(2,0,R)(1,1,R)(2,1,R)(2,2,R)(2,3,R)(2,3,R)</td><td>3</td><td>PID 1 flushes 1 page; frames 0 and 2 freed then reused in order; hand 0&rarr;1&rarr;0&rarr;1&rarr;1; M=6 H=1 E=0 C=1; FIFO/LRU queues empty</td><td>same</td><td>pass</td></tr>
+  <tr><td>Empty trace</td><td>header only</td><td>4</td><td>valid; all counts 0; no warning</td><td>same</td><td>pass</td></tr>
+  <tr><td>Invalid inputs</td><td>13 bad files (Section 6.D), 5 bad frame counts</td><td>&ndash;</td><td>rejected with a message, no results</td><td>all rejected</td><td>pass</td></tr>
+  <tr><td>Warning rule</td><td>19 vs 20 refs; D = F vs D &gt; F; rate 0.45 vs 0.50</td><td>4</td><td>off / on in each pair; first warning at reference 20</td><td>same</td><td>pass</td></tr>
+  <tr><td>Demand after finish</td><td>PID 1 ends, PID 2 continues</td><td>8</td><td>PID 1's working set leaves D</td><td>same</td><td>pass</td></tr>
+  <tr><td>Changing locality</td><td>80 refs pages 0&ndash;1, 160 cycling 0&ndash;7, 80 pages 0&ndash;1</td><td>4</td><td>no warning in phase 1; warning in phase 2; ws = 2 and warning off 20 refs into phase 3</td><td>same; first warning at reference 92, all policies</td><td>pass</td></tr>
+  <tr><td>Phase rule</td><td>(first uses, ws, length) = (4,4,20), (3,4,20), (20,20,20), (1,1,2), (0,0,0)</td><td>&ndash;</td><td>1, 0, 0, 1, 0</td><td>same</td><td>pass</td></tr>
+  <tr><td>Phase detection</td><td>40 refs cycling 0&ndash;3, then 40 cycling 100&ndash;103</td><td>4</td><td>one change, at reference 60, under every policy</td><td>same</td><td>pass</td></tr>
+  <tr><td>No false change</td><td>scan of 60 pages; loop over 5 pages</td><td>4</td><td>0 changes</td><td>0</td><td>pass</td></tr>
+  <tr><td>FIFO-RD worked example</td><td>Table 4</td><td>6</td><td>FIFO-R: H=54 M=8; others: H=55 M=7; FIFO-R evicts page 13, FIFO-RD page 0</td><td>same</td><td>pass</td></tr>
+  <tr><td>Demotion is per process</td><td>PID 2 hit page, then PID 1 changes phase</td><td>16</td><td>PID 1's bits all 0; PID 2's bit stays 1</td><td>same</td><td>pass</td></tr>
+  <tr><td>Random traces</td><td>20 traces, 500&ndash;1,450 refs, 4 PIDs</td><td>1&ndash;9</td><td>every invariant after every step; memory empty at the end</td><td>no violation; 800 demotions</td><td>pass</td></tr>
+</table>
+<p>Last line of <code>make test</code>: <code>679 checks, 0 failed</code>.</p>
+
+<h2>Appendix B. Command reference</h2>
+<p class="tcap">Table B1. Commands.</p>
+<table class="small">
+  <tr><th>Command</th><th>What it does</th></tr>
+  <tr><td><code>make</code>, <code>make test</code></td><td>build <code>bin/vmsim</code>, <code>bin/vmgen</code>, <code>bin/test_sim</code>; run the unit tests</td></tr>
+  <tr><td><code>make experiments</code></td><td>regenerate every trace, table and figure in <code>results/</code></td></tr>
+  <tr><td><code>make report</code>, <code>make zip</code></td><td>print this report to PDF; build the submission archive in <code>dist/</code></td></tr>
+  <tr><td><code>vmsim run -p P -f F [-l PREFIX] [-c] TRACE</code></td><td>P = fifo, lru, clock, fifo-r or fifo-rd; F = frames or a percentage such as 0.1%; -l writes PREFIX_steps.csv and PREFIX_warnings.csv; -c checks the invariants after every step</td></tr>
+  <tr><td><code>vmsim compare TRACE F1,F2,...</code></td><td>all five policies for each size; CSV columns policy, frames, refs, hits, faults, fault_rate, page_ins, evict_writebacks, completion_flushes, util_mean, util_peak, warn_steps, first_warn, phase_changes; Belady's anomaly on stderr</td></tr>
+  <tr><td><code>vmgen zipf -s SEED -n PROCS -r REFS -p PAGES -a ALPHA -w WRITEP</code></td><td>Zipf workload; process <i>i</i> issues REFS &minus; <i>i</i>&middot;REFS/(2&middot;PROCS) references, round-robin</td></tr>
+  <tr><td><code>vmgen shift ... -k PHASES</code></td><td>same, with PHASES working sets per process, each on fresh pages</td></tr>
+  <tr><td><code>vmgen phase [-p PAGES]</code></td><td>the proposal's changing-locality trace</td></tr>
+  <tr><td><code>python3 tools/msr_to_trace.py IN.zst OUT.csv</code></td><td>convert an MSR trace to our format</td></tr>
+</table>
+<p>Step log columns: step, pid, page, op, result (H/M), frame, ws, fault_rate, demand_pre, demand_post, used,
+sys_warn, phase_change. Warning log columns: step, pid, event (ON/OFF), ws, fault_rate, demand.</p>
+
+<h2>Appendix C. Sample program output</h2>
+<p>Terminal output of the commands shown, copied without changes except that blank lines are removed and,
+where marked &ldquo;table only&rdquo;, the summary lines after the table are left out.</p>
+<pre>$ ./bin/vmsim run -p lru -f 0.1% data/msr_hm_0.csv
+policy LRU, 439 frames, 3993316 references, 1 process, 439187 distinct pages
+   pid      refs      hits    faults   fault%  page-ins  evict-wb  flushes  first-warn  phases
+     1   3993316   1891574   2101742   52.63%   2101742         0        0           -     112
+   all   3993316   1891574   2101742   52.63%   2101742         0        0           -     112
+frame utilization: mean 1.000, peak 1.000
+thrashing warning (heuristic): on for 0 of 3993316 steps
+phase changes detected: 112</pre>
+<pre>$ ./bin/vmsim run -p fifo-r -f 2000 traces/shift_k5_seed47.csv     (table only)
+   pid      refs      hits    faults   fault%  page-ins  evict-wb  flushes  first-warn  phases
+     1     25000     19742      5258   21.03%      5258      1779      874           -       4
+     2     21875     16925      4950   22.63%      4950      1790      579           -       4
+     3     18750     14159      4591   24.49%      4591      1919      378           -       4
+     4     15625     11512      4113   26.32%      4113      1724      278           -       4
+   all     81250     62338     18912   23.28%     18912      7212     2109           -      16
+$ ./bin/vmsim run -p lru -f 2000 traces/shift_k5_seed47.csv        (table only)
+   all     81250     62622     18628   22.93%     18628      7358     1998           -      16
+$ ./bin/vmsim run -p fifo-rd -f 2000 traces/shift_k5_seed47.csv    (table only)
+   pid      refs      hits    faults   fault%  page-ins  evict-wb  flushes  first-warn  phases
+     1     25000     19964      5036   20.14%      5036      1765      850           -       4
+     2     21875     17143      4732   21.63%      4732      1815      514           -       4
+     3     18750     14325      4425   23.60%      4425      1879      381           -       4
+     4     15625     11671      3954   25.31%      3954      1678      302           -       4
+   all     81250     63103     18147   22.33%     18147      7137     2047           -      16</pre>
+<pre>$ ./bin/vmsim compare traces/belady.csv 3,4 | cut -d, -f1-5
+FIFO anomaly: 3 frames -> 9 faults, 4 frames -> 10 faults
+policy,frames,refs,hits,faults
+FIFO,3,12,3,9
+FIFO,4,12,2,10
+LRU,3,12,2,10
+LRU,4,12,4,8
+CLOCK,3,12,3,9
+CLOCK,4,12,2,10
+FIFO-R,3,12,2,10
+FIFO-R,4,12,4,8
+FIFO-RD,3,12,2,10
+FIFO-RD,4,12,4,8
+$ ./bin/vmsim run -p lru -f 0 traces/belady.csv
+invalid frame count '0': must be a positive integer or a percentage
+$ ./bin/vmsim run -p lru -f 2 bad.csv          (line 3 is "1,1,X")
+bad.csv:3: op must be R or W
+$ ./bin/vmgen zipf -n abc
+vmgen: -n needs a whole number, got 'abc'</pre>
+<pre>$ make test        (end of the output)
+FIFO-RD worked example (stale reference bits)
+  ok   stale bits, FIFO-R                 F=6  H=54 M=8 E=0 C=0  (FIFO-R)
+  ok   stale bits, the other policies     F=6  H=55 M=7 E=0 C=0  (FIFO LRU CLOCK FIFO-RD)
+FIFO-RD demotes only the process that changed phase
+random traces, invariants after every reference
+    20 traces x 5 policies x 5 frame counts; FIFO-RD demoted 800 times
+
+679 checks, 0 failed</pre>
+
+</body>
+</html>

@@ -1,13 +1,14 @@
 /*
  * sim.c - frames, the replacement policies, process cleanup,
- * working-set windows and thrashing warnings.
+ * working-set windows, thrashing warnings and phase changes.
  *
  * FIFO and LRU share one doubly linked queue of frames:
  *   - a newly loaded page is appended at the tail;
  *   - LRU also moves a page to the tail on every hit (FIFO does not);
  *   - the victim is always the head.
- * Clock and FIFO-Reinsertion keep a reference bit per frame and a hand that
- * sweeps the frames; they differ only in the bit given to a newly loaded page.
+ * Clock, FIFO-Reinsertion and FIFO-RD keep a reference bit per frame and a
+ * hand that sweeps the frames. Clock and FIFO-R differ only in the bit given
+ * to a newly loaded page; FIFO-RD is FIFO-R plus demotion on a phase change.
  */
 #include "sim.h"
 
@@ -16,12 +17,12 @@
 
 const char *policy_name(Policy p)
 {
-    static const char *names[NPOLICIES] = { "FIFO", "LRU", "CLOCK", "FIFO-R" };
+    static const char *names[NPOLICIES] = { "FIFO", "LRU", "CLOCK", "FIFO-R", "FIFO-RD" };
     return names[p];
 }
 
 /* Clock-style policies use the hand instead of the queue. */
-static int uses_hand(Policy p) { return p == CLOCK || p == FIFO_R; }
+static int uses_hand(Policy p) { return p == CLOCK || p == FIFO_R || p == FIFO_RD; }
 
 int policy_parse(const char *s, Policy *p)
 {
@@ -29,12 +30,18 @@ int policy_parse(const char *s, Policy *p)
     if (strcmp(s, "lru") == 0 || strcmp(s, "LRU") == 0)     { *p = LRU;   return 0; }
     if (strcmp(s, "clock") == 0 || strcmp(s, "CLOCK") == 0) { *p = CLOCK; return 0; }
     if (strcmp(s, "fifo-r") == 0 || strcmp(s, "FIFO-R") == 0) { *p = FIFO_R; return 0; }
+    if (strcmp(s, "fifo-rd") == 0 || strcmp(s, "FIFO-RD") == 0) { *p = FIFO_RD; return 0; }
     return -1;
 }
 
 int sim_warn_rule(long refs, long demand, int nframes, int win_faults, int win_len)
 {
     return refs >= WINDOW && demand > nframes && 2 * win_faults >= win_len;
+}
+
+int sim_new_ws_rule(int win_firsts, int ws, int win_len)
+{
+    return win_len > 0 && win_firsts == ws && ws < win_len;
 }
 
 /* ---------- FIFO/LRU queue ---------- */
@@ -113,7 +120,8 @@ static void load_page(Sim *s, int f, int key)
     Frame *fr = &s->frames[f];
     fr->key = key;
     fr->dirty = 0;
-    fr->ref = (s->policy == CLOCK);           /* Clock: a load counts as a reference */
+    fr->ref = (s->policy == CLOCK);           /* Clock: a load counts as a reference;
+                                                 FIFO-R and FIFO-RD: it does not */
     s->where[key] = f;
     s->used++;
     if (uses_hand(s->policy))
@@ -134,19 +142,22 @@ static void touch_page(Sim *s, int f)         /* a hit */
 
 /* ---------- per-process window and warnings ---------- */
 
-static void window_push(Proc *p, int key, int fault)
+static void window_push(Proc *p, int key, int fault, int first)
 {
+    int slot = p->win_len;                    /* next empty entry ...           */
     if (p->win_len < WINDOW) {
-        p->win_key[p->win_len] = key;
-        p->win_fault[p->win_len] = (char)fault;
         p->win_len++;
-    } else {                                  /* overwrite the oldest entry */
-        p->win_faults -= p->win_fault[p->win_pos];
-        p->win_key[p->win_pos] = key;
-        p->win_fault[p->win_pos] = (char)fault;
+    } else {                                  /* ... or overwrite the oldest one */
+        slot = p->win_pos;
+        p->win_faults -= p->win_fault[slot];
+        p->win_firsts -= p->win_first[slot];
         p->win_pos = (p->win_pos + 1) % WINDOW;
     }
+    p->win_key[slot] = key;
+    p->win_fault[slot] = (char)fault;
+    p->win_first[slot] = (char)first;
     p->win_faults += fault;
+    p->win_firsts += first;
 
     int distinct = 0;                         /* working-set size */
     for (int i = 0; i < p->win_len; i++) {
@@ -181,6 +192,42 @@ static void update_warnings(Sim *s)
             set_warning(s, i, sim_warn_rule(p->refs, s->demand, s->nframes,
                                              p->win_faults, p->win_len));
     }
+}
+
+/* ---------- phase changes and FIFO-RD ---------- */
+
+/* FIFO-RD: clear the reference bits of all of a process's resident pages.
+ * Its old working set then gets no second chance and is evicted on the
+ * hand's next pass. One pass over the frames; phase changes are rare. */
+static void demote(Sim *s, int proc)
+{
+    for (int f = 0; f < s->nframes; f++)
+        if (s->frames[f].key >= 0 && s->t->key_proc[s->frames[f].key] == proc)
+            s->frames[f].ref = 0;
+}
+
+/* Called after the window is updated. A phase change is the moment the
+ * process's working set becomes entirely new, after it had been settled
+ * (the rule false) for at least WINDOW references. This ignores a process's
+ * start and the brief flicker while a new working set is forming.
+ * Returns 1 on a phase change. */
+static int detect_phase(Sim *s, int proc)
+{
+    Proc *p = &s->procs[proc];
+    int change = 0;
+    if (sim_new_ws_rule(p->win_firsts, p->ws, p->win_len)) {
+        change = (p->settled >= WINDOW);
+        p->settled = 0;
+    } else {
+        p->settled++;
+    }
+    if (change) {
+        p->phases++;
+        s->phases++;
+        if (s->policy == FIFO_RD)
+            demote(s, proc);
+    }
+    return change;
 }
 
 /* A process finished: flush its dirty pages and free all of its frames.
@@ -244,8 +291,9 @@ void sim_step(Sim *s)
 
     /* Metrics after the reference, before any cleanup. */
     int old_ws = p->ws;
-    window_push(p, r->key, fault);
+    window_push(p, r->key, fault, r->first);
     s->demand += p->ws - old_ws;
+    int new_phase = detect_phase(s, r->proc);
     long demand_pre = s->demand;
     double util = (double)s->used / s->nframes;
     s->util_sum += util;
@@ -269,10 +317,10 @@ void sim_step(Sim *s)
         finish_process(s, r->proc);
 
     if (s->steplog)
-        fprintf(s->steplog, "%ld,%d,%lld,%c,%c,%d,%d,%.2f,%ld,%ld,%d,%d\n",
+        fprintf(s->steplog, "%ld,%d,%lld,%c,%c,%d,%d,%.2f,%ld,%ld,%d,%d,%d\n",
                 s->step + 1, r->pid, r->page, r->op, fault ? 'M' : 'H', frame_used,
                 p->ws, (double)p->win_faults / p->win_len, demand_pre, s->demand,
-                s->used, any_warn);
+                s->used, any_warn, new_phase);
     s->step++;
 }
 
@@ -347,20 +395,23 @@ int sim_check(const Sim *s)
     }
 
     /* Per-process counters add up to the totals; demand matches the windows. */
-    long refs = 0, hits = 0, faults = 0, wb = 0, fl = 0, demand = 0;
+    long refs = 0, hits = 0, faults = 0, wb = 0, fl = 0, demand = 0, phases = 0;
     for (int i = 0; i < t->nprocs; i++) {
         const Proc *p = &s->procs[i];
         if (p->hits + p->faults != p->refs)
             FAIL("pid %d: hits + faults != refs", t->proc_pid[i]);
+        if (p->win_firsts > p->ws)            /* each first use is a different page */
+            FAIL("pid %d: %d first uses but only %d pages in the window",
+                 t->proc_pid[i], p->win_firsts, p->ws);
         refs += p->refs; hits += p->hits; faults += p->faults;
-        wb += p->writebacks; fl += p->flushes;
+        wb += p->writebacks; fl += p->flushes; phases += p->phases;
         if (p->active)
             demand += p->ws;
         if (p->done && p->warn)
             FAIL("finished pid %d still has a warning", t->proc_pid[i]);
     }
     if (refs != s->step || hits != s->hits || faults != s->faults ||
-        wb != s->writebacks || fl != s->flushes)
+        wb != s->writebacks || fl != s->flushes || phases != s->phases)
         FAIL("per-process counts do not sum to the totals");
     if (demand != s->demand)
         FAIL("demand %ld != sum of active working sets %ld", s->demand, demand);

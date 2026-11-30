@@ -2,8 +2,9 @@
  * test_sim.c - unit tests for the simulator.
  *
  * Covers every case in the proposal's test table, the feedback's cleanup /
- * Clock-hand test, the warning-rule boundaries, the phase-change workload,
- * and random traces with all invariants checked after every reference.
+ * Clock-hand test, the warning-rule boundaries, the changing-locality
+ * workload, phase-change detection and FIFO-RD (our extension), and random
+ * traces with all invariants checked after every reference.
  *
  * Notation in comments: "0R" = page 0 read by PID 1.
  * H = hits, M = faults, E = eviction write-backs, C = completion flushes.
@@ -29,7 +30,8 @@ static int checks, failures;
 /* Parses CSV text (header included) into a trace. Returns 0 if valid. */
 static int parse(const char *csv, Trace *t)
 {
-    FILE *f = fmemopen((void *)csv, strlen(csv), "r");
+    /* fmemopen rejects a zero-length buffer, so an empty file is /dev/null */
+    FILE *f = *csv ? fmemopen((void *)csv, strlen(csv), "r") : fopen("/dev/null", "r");
     if (!f)
         return -1;
     int rc = trace_read(f, "test", t);
@@ -67,16 +69,18 @@ static void run_checked(Sim *s, const Trace *t, Policy p, int frames)
     }
 }
 
-/* Runs `trace` under each policy in `policies` and checks H, M, E, C. */
+/* Runs `trace` under each policy in `policies` and checks H, M, E, C.
+ * Prints one line per case: the expected counts and whether every policy got them. */
 static void expect(const char *name, const char *trace, int is_short, int frames,
                    const Policy *policies, int npol, long H, long M, long E, long C)
 {
-    printf("  %s\n", name);
+    int before = failures;
     Trace t;
     int rc = is_short ? parse_short(trace, &t) : parse(trace, &t);
     CHECK(rc == 0);
     if (rc != 0)
         return;
+    char names[64] = "";
     for (int i = 0; i < npol; i++) {
         Sim s;
         run_checked(&s, &t, policies[i], frames);
@@ -86,31 +90,35 @@ static void expect(const char *name, const char *trace, int is_short, int frames
         CHECK(s.hits == H && s.faults == M && s.writebacks == E && s.flushes == C);
         CHECK(s.used == 0);                       /* every process cleaned up at the end */
         sim_free(&s);
+        strcat(names, i ? " " : "");
+        strcat(names, policy_name(policies[i]));
     }
     trace_free(&t);
+    printf("  %-4s %-34s F=%d  H=%ld M=%ld E=%ld C=%ld  (%s)\n", failures == before ? "ok" : "FAIL",
+           name, frames, H, M, E, C, npol == NPOLICIES ? "all policies" : names);
 }
 
-static const Policy ALL[] = { FIFO, LRU, CLOCK, FIFO_R };
+static const Policy ALL[] = { FIFO, LRU, CLOCK, FIFO_R, FIFO_RD };
 static const Policy ONLY_FIFO[] = { FIFO };
 static const Policy ONLY_LRU[] = { LRU };
 static const Policy ONLY_CLOCK[] = { CLOCK };
-static const Policy ONLY_FIFO_R[] = { FIFO_R };
+static const Policy BOTH_FIFO_R[] = { FIFO_R, FIFO_RD };
 
 static void test_proposal_table(void)
 {
     printf("proposal test table\n");
-    expect("one frame, clean eviction",  "0R 1R 0R", 1, 1, ALL, 4, 0, 3, 0, 0);
-    expect("repeated page",              "0R 0W 0R", 1, 1, ALL, 4, 2, 1, 0, 1);
-    expect("dirty eviction",             "0W 1R",    1, 1, ALL, 4, 0, 2, 1, 0);
+    expect("one frame, clean eviction",  "0R 1R 0R", 1, 1, ALL, NPOLICIES, 0, 3, 0, 0);
+    expect("repeated page",              "0R 0W 0R", 1, 1, ALL, NPOLICIES, 2, 1, 0, 1);
+    expect("dirty eviction",             "0W 1R",    1, 1, ALL, NPOLICIES, 0, 2, 1, 0);
     expect("FIFO vs LRU (FIFO)",  "0R 1R 0R 2R 0R", 1, 2, ONLY_FIFO, 1, 1, 4, 0, 0);
     expect("FIFO vs LRU (LRU)",   "0R 1R 0R 2R 0R", 1, 2, ONLY_LRU,  1, 2, 3, 0, 0);
     expect("Clock bits and hand", "0R 1R 0R 2R 1R", 1, 2, ONLY_CLOCK, 1, 2, 3, 0, 0);
     /* FIFO-Reinsertion loads with bit 0: 2R evicts page 1 (never hit), so 1R misses. */
-    expect("FIFO-Reinsertion, same trace", "0R 1R 0R 2R 1R", 1, 2, ONLY_FIFO_R, 1, 1, 4, 0, 0);
+    expect("FIFO-Reinsertion, same trace", "0R 1R 0R 2R 1R", 1, 2, BOTH_FIFO_R, 2, 1, 4, 0, 0);
     expect("separate page identities",
-           "pid,page,op\n1,0,R\n2,0,R\n1,0,R\n2,0,R\n", 0, 2, ALL, 4, 2, 2, 0, 0);
+           "pid,page,op\n1,0,R\n2,0,R\n1,0,R\n2,0,R\n", 0, 2, ALL, NPOLICIES, 2, 2, 0, 0);
     expect("completion and reuse",
-           "pid,page,op\n1,0,W\n2,0,R\n", 0, 1, ALL, 4, 0, 2, 0, 1);
+           "pid,page,op\n1,0,W\n2,0,R\n", 0, 1, ALL, NPOLICIES, 0, 2, 0, 1);
     expect("FIFO anomaly, 3 frames", "1R 2R 3R 4R 1R 2R 5R 1R 2R 3R 4R 5R", 1, 3,
            ONLY_FIFO, 1, 3, 9, 0, 0);
     expect("FIFO anomaly, 4 frames", "1R 2R 3R 4R 1R 2R 5R 1R 2R 3R 4R 5R", 1, 4,
@@ -308,10 +316,173 @@ static void test_phase_workload(void)
         CHECK(!warned_in_phase1);
         CHECK(warned_in_phase2);
         CHECK(s.procs[0].ws == 2 && s.procs[0].warn == 0);   /* 20 refs into phase 3 */
-        printf("    %-6s first warning at step %ld (%ld refs into phase 2)\n",
+        printf("    %-7s first warning at step %ld (%ld refs into phase 2)\n",
                policy_name((Policy)p), s.procs[0].first_warn, s.procs[0].first_warn - 80);
         sim_free(&s);
     }
+    trace_free(&t);
+}
+
+/* ---------- phase changes and FIFO-RD (our extension) ---------- */
+
+/* Hand-checked boundaries of the phase rule: every page in the window is new
+ * (first uses == distinct pages) and some page was used twice. */
+static void test_phase_rule(void)
+{
+    printf("phase-change rule boundaries\n");
+    CHECK(sim_new_ws_rule(4, 4, 20) == 1);    /* 4 new pages, reused: new working set */
+    CHECK(sim_new_ws_rule(3, 4, 20) == 0);    /* one page was used before the window */
+    CHECK(sim_new_ws_rule(20, 20, 20) == 0);  /* 20 different new pages: a scan      */
+    CHECK(sim_new_ws_rule(1, 1, 2) == 1);     /* smallest case: one new page, twice  */
+    CHECK(sim_new_ws_rule(0, 0, 0) == 0);     /* empty window                        */
+}
+
+/* Appends `n` references of PID `pid` cycling over pages base .. base+k-1. */
+static void add_cycle(char *buf, int pid, int base, int k, int n)
+{
+    for (int i = 0; i < n; i++)
+        sprintf(buf + strlen(buf), "%d,%d,R\n", pid, base + i % k);
+}
+
+/* Steps a run and returns the step (1-based) of its first phase change, 0 = none. */
+static long first_phase_step(const Trace *t, Policy p)
+{
+    Sim s;
+    long at = 0;
+    sim_init(&s, t, p, 4);
+    while (s.step < t->n) {
+        sim_step(&s);
+        if (s.phases && !at)
+            at = s.step;
+    }
+    sim_free(&s);
+    return at;
+}
+
+/* Detection depends only on the references, so it is the same for every policy. */
+static void test_phase_detection(void)
+{
+    printf("phase-change detection\n");
+    static char buf[16384];
+    Trace t;
+
+    /* 40 refs cycling pages 0-3, then 40 refs cycling pages 100-103. The window
+     * is all new for the first time at reference 60 (refs 41..60). */
+    strcpy(buf, "pid,page,op\n");
+    add_cycle(buf, 1, 0, 4, 40);
+    add_cycle(buf, 1, 100, 4, 40);
+    parse(buf, &t);
+    for (int p = 0; p < NPOLICIES; p++)
+        CHECK(first_phase_step(&t, (Policy)p) == 60);
+    Sim s;
+    run_checked(&s, &t, LRU, 4);
+    CHECK(s.phases == 1 && s.procs[0].phases == 1);
+    sim_free(&s);
+    trace_free(&t);
+    printf("    two phases: one change, at reference 60 (20 refs into phase 2), all policies\n");
+
+    /* A scan never reuses a page, and a steady loop never changes pages:
+     * neither is a phase change. The loop also shows a process's start is not one. */
+    strcpy(buf, "pid,page,op\n");
+    add_cycle(buf, 1, 0, 60, 60);
+    parse(buf, &t);
+    run_checked(&s, &t, FIFO_RD, 4);
+    CHECK(s.phases == 0);
+    sim_free(&s);
+    trace_free(&t);
+
+    strcpy(buf, "pid,page,op\n");
+    add_cycle(buf, 1, 0, 5, 100);
+    parse(buf, &t);
+    run_checked(&s, &t, FIFO_RD, 4);
+    CHECK(s.phases == 0);
+    sim_free(&s);
+    trace_free(&t);
+    printf("    scan of 60 pages and steady 5-page loop: no change\n");
+}
+
+/* Returns 1 if PID 1's virtual page `page` is resident. */
+static int resident(const Sim *s, long long page)
+{
+    for (int k = 0; k < s->t->npages; k++)
+        if (s->t->key_proc[k] == 0 && s->t->key_page[k] == page)
+            return s->where[k] >= 0;
+    return 0;
+}
+
+/* The worked example in the report (F = 6, one process, all reads):
+ *   refs  1-40  pages 0 and 1 alternate: both are hit, so their bits are 1
+ *   refs 41-59  pages 10, 11, 12 in a loop: hit, bits 1
+ *   ref  60     page 13, loaded with bit 0. The window (refs 41-60) is all new:
+ *               phase change. FIFO-RD clears every bit of the process.
+ *   ref  61     page 14 needs a frame. FIFO-R spares the stale pages 0 and 1
+ *               (bits 1) and evicts page 13, the only page with bit 0.
+ *               FIFO-RD evicts page 0, the oldest load. LRU, FIFO and Clock
+ *               also evict page 0.
+ *   ref  62     page 13 again: a fault for FIFO-R only.                     */
+static void test_fifo_rd_example(void)
+{
+    printf("FIFO-RD worked example (stale reference bits)\n");
+    static char trace[1024];
+    trace[0] = '\0';
+    for (int i = 0; i < 20; i++) strcat(trace, "0R 1R ");
+    for (int i = 0; i < 6; i++)  strcat(trace, "10R 11R 12R ");
+    strcat(trace, "10R 13R 14R 13R");
+
+    const Policy others[] = { FIFO, LRU, CLOCK, FIFO_RD };
+    expect("stale bits, FIFO-R", trace, 1, 6, BOTH_FIFO_R, 1, 54, 8, 0, 0);
+    expect("stale bits, the other policies", trace, 1, 6, others, 4, 55, 7, 0, 0);
+
+    Trace t;
+    parse_short(trace, &t);
+    for (int p = FIFO_R; p <= FIFO_RD; p++) {
+        Sim s;
+        sim_init(&s, &t, (Policy)p, 6);
+        for (int i = 0; i < 60; i++)
+            sim_step(&s);
+        int all_clear = 1, any_set = 0;
+        for (int f = 0; f < 6; f++) {
+            all_clear &= (s.frames[f].ref == 0);
+            any_set |= s.frames[f].ref;
+        }
+        sim_step(&s);                                      /* ref 61: page 14 */
+        if (p == FIFO_RD) {
+            CHECK(all_clear && s.phases == 1);             /* demoted at ref 60 */
+            CHECK(!resident(&s, 0) && resident(&s, 13));   /* stale page 0 evicted */
+        } else {
+            CHECK(any_set && s.phases == 1);               /* detected, not acted on */
+            CHECK(resident(&s, 0) && !resident(&s, 13));   /* new page 13 evicted */
+        }
+        CHECK(sim_check(&s) == 0);
+        sim_free(&s);
+    }
+    trace_free(&t);
+}
+
+/* Demotion clears only the changing process's bits; PID 2 keeps its bit. */
+static void test_demotion_only_owner(void)
+{
+    printf("FIFO-RD demotes only the process that changed phase\n");
+    static char buf[4096];
+    strcpy(buf, "pid,page,op\n2,0,R\n2,0,R\n");     /* PID 2: page 0 hit, bit 1 */
+    add_cycle(buf, 1, 0, 2, 40);                    /* PID 1, phase 1 */
+    add_cycle(buf, 1, 100, 2, 20);                  /* PID 1, phase 2: change at its ref 60 */
+    strcat(buf, "2,1,R\n");                         /* keeps PID 2 alive until the end */
+    Trace t;
+    parse(buf, &t);
+    Sim s;
+    sim_init(&s, &t, FIFO_RD, 16);
+    while (s.step < 62)
+        sim_step(&s);
+    /* PID 2 appears first in the file, so it is process index 0 and PID 1 is index 1. */
+    CHECK(s.procs[1].phases == 1 && s.procs[0].phases == 0);
+    for (int f = 0; f < 16; f++) {
+        int k = s.frames[f].key;
+        if (k >= 0)
+            CHECK(s.frames[f].ref == (t.key_proc[k] == 0));   /* only PID 2 keeps a 1 */
+    }
+    CHECK(sim_check(&s) == 0);
+    sim_free(&s);
     trace_free(&t);
 }
 
@@ -320,6 +491,7 @@ static void test_random_invariants(void)
 {
     printf("random traces, invariants after every reference\n");
     unsigned seed = 12345;
+    long phases = 0;
     char *buf = malloc(1 << 20);
     for (int round = 0; round < 20; round++) {
         strcpy(buf, "pid,page,op\n");
@@ -330,6 +502,8 @@ static void test_random_invariants(void)
             int pid = 1 + (seed >> 16) % 4;
             seed = seed * 1103515245u + 12345u;
             int page = (seed >> 16) % (4 + round);
+            if (round % 2)                        /* odd rounds: working sets shift */
+                page = (i / 200) * 1000 + page % 6;
             seed = seed * 1103515245u + 12345u;
             len += sprintf(buf + len, "%d,%d,%c\n", pid, page, (seed >> 16) % 3 ? 'R' : 'W');
         }
@@ -340,10 +514,14 @@ static void test_random_invariants(void)
                 Sim s;
                 run_checked(&s, &t, (Policy)p, f);
                 CHECK(s.used == 0);
+                phases += (p == FIFO_RD) * s.phases;
                 sim_free(&s);
             }
         trace_free(&t);
     }
+    CHECK(phases > 0);                            /* FIFO-RD's demotion was exercised */
+    printf("    20 traces x %d policies x 5 frame counts; FIFO-RD demoted %ld times\n",
+           NPOLICIES, phases);
     free(buf);
 }
 
@@ -357,6 +535,10 @@ int main(void)
     test_warning_rule();
     test_demand_after_finish();
     test_phase_workload();
+    test_phase_rule();
+    test_phase_detection();
+    test_fifo_rd_example();
+    test_demotion_only_owner();
     test_random_invariants();
     printf("\n%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

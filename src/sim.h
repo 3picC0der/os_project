@@ -13,6 +13,10 @@
  *   - Thrashing warning (a simulation heuristic, not a real OS detector):
  *     a process warns when it has >= WINDOW references, total demand D
  *     (sum of active working sets) > F, and window fault rate >= 0.50.
+ *   - Phase change (our extension): a process has moved to a new working set
+ *     when every page in its window is new (used for the first time inside
+ *     the window) and at least one of them was used twice. It is detected
+ *     for every policy; only FIFO-RD acts on it.
  */
 #ifndef SIM_H
 #define SIM_H
@@ -24,9 +28,12 @@
 
 /* CLOCK follows the proposal: a page load sets the reference bit.
  * FIFO_R is the HotOS'23 paper's FIFO-Reinsertion: identical, except a load
- * leaves the bit at 0, so a page only survives the hand if it was hit. */
-typedef enum { FIFO, LRU, CLOCK, FIFO_R } Policy;
-#define NPOLICIES 4
+ * leaves the bit at 0, so a page only survives the hand if it was hit.
+ * FIFO_RD is our extension, FIFO-Reinsertion with phase demotion: FIFO_R,
+ * plus when a process changes phase, the reference bits of all of its
+ * resident pages are cleared, so its old pages get no second chance. */
+typedef enum { FIFO, LRU, CLOCK, FIFO_R, FIFO_RD } Policy;
+#define NPOLICIES 5
 
 typedef struct {
     int key;          /* resident (pid, page) key, or -1 if the frame is free */
@@ -43,12 +50,15 @@ typedef struct {
     /* sliding window over this process's own last WINDOW references */
     int  win_key[WINDOW];
     char win_fault[WINDOW];
-    int  win_len, win_pos, win_faults;
+    char win_first[WINDOW];   /* 1 if that reference was its page's first use   */
+    int  win_len, win_pos, win_faults, win_firsts;
     int  ws;                  /* working-set size: distinct pages in the window   */
     /* state */
     int  active, done, warn;
+    long settled;             /* references since the window was last all new    */
     long first_warn;          /* step (1-based) of first warning, 0 = never      */
     long warn_steps;          /* number of steps with this process warning       */
+    long phases;              /* phase changes detected                          */
 } Proc;
 
 typedef struct {
@@ -71,6 +81,7 @@ typedef struct {
     double util_peak;
     long sys_warn_steps;      /* steps on which any process warned              */
     long first_sys_warn;      /* first such step (1-based), 0 = never           */
+    long phases;              /* phase changes detected, all processes          */
 
     FILE *steplog;            /* optional per-step CSV log                      */
     FILE *warnlog;            /* optional warning ON/OFF transition log         */
@@ -87,6 +98,10 @@ int  sim_check(const Sim *s);
 
 /* The warning rule on its own, so it can be unit-tested. */
 int  sim_warn_rule(long refs, long demand, int nframes, int win_faults, int win_len);
+
+/* The phase-change rule on its own: every page in the window is new
+ * (first uses == distinct pages) and some page was used twice (ws < len). */
+int  sim_new_ws_rule(int win_firsts, int ws, int win_len);
 
 const char *policy_name(Policy p);
 int  policy_parse(const char *s, Policy *p);

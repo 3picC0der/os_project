@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 750" font-family="Helvetica, Arial, sans-serif" font-size="12">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#000"/>
+    </marker>
+  </defs>
+  <style>
+    .box { fill: #fff; stroke: #000; stroke-width: 1.2; }
+    .dia { fill: #fff; stroke: #000; stroke-width: 1.2; }
+    .new { fill: #f2f2f2; }
+    .t { text-anchor: middle; }
+    .b { font-weight: bold; }
+    .s { font-size: 11px; fill: #333; }
+    .lab { font-size: 11px; font-style: italic; }
+    .line { stroke: #000; stroke-width: 1.2; fill: none; marker-end: url(#a); }
+  </style>
+
+  <!-- 1 next reference -->
+  <rect class="box" x="140" y="10" width="220" height="36" rx="18"/>
+  <text class="t b" x="250" y="33">next reference (pid, page, op)</text>
+  <path class="line" d="M250,46 L250,66"/>
+
+  <!-- 2 resident? -->
+  <polygon class="dia" points="250,68 340,100 250,132 160,100"/>
+  <text class="t" x="250" y="104">page resident?</text>
+  <path class="line" d="M340,100 L438,100"/>
+  <text class="lab" x="352" y="94">yes: hit</text>
+  <rect class="box" x="440" y="74" width="300" height="52"/>
+  <text class="t" x="590" y="94">LRU moves the page to the most-recent end;</text>
+  <text class="t" x="590" y="111">clock family sets its reference bit; FIFO: nothing</text>
+  <path class="line" d="M250,132 L250,152"/>
+  <text class="lab" x="258" y="147">no: fault, one page-in</text>
+
+  <!-- 3 free frame? -->
+  <polygon class="dia" points="250,154 340,186 250,218 160,186"/>
+  <text class="t" x="250" y="190">free frame?</text>
+  <path class="line" d="M160,186 L78,186 L78,238"/>
+  <text class="lab" x="100" y="180">yes</text>
+  <rect class="box" x="28" y="240" width="100" height="38"/>
+  <text class="t" x="78" y="257">lowest-index</text>
+  <text class="t" x="78" y="271">free frame</text>
+  <path class="line" d="M340,186 L438,186"/>
+  <text class="lab" x="356" y="180">no</text>
+  <rect class="box" x="440" y="150" width="300" height="72"/>
+  <text class="t" x="590" y="169">policy picks a victim from any process:</text>
+  <text class="t" x="590" y="185">FIFO / LRU: head of the queue; clock family:</text>
+  <text class="t" x="590" y="201">hand clears 1-bits, evicts the first 0-bit page;</text>
+  <text class="t" x="590" y="216">dirty victim: one eviction write-back</text>
+  <path class="line" d="M590,222 L590,250 L362,250"/>
+
+  <!-- 4 load -->
+  <rect class="box" x="140" y="240" width="220" height="52"/>
+  <text class="t" x="250" y="260">load page; bit = 1 for CLOCK,</text>
+  <text class="t" x="250" y="276">0 for FIFO-R and FIFO-RD</text>
+  <path class="line" d="M128,259 L138,259"/>
+  <path class="line" d="M250,292 L250,322"/>
+  <path class="line" d="M590,126 L590,140 L750,140 L750,310 L252,310"/>
+
+  <!-- 5 dirty -->
+  <rect class="box" x="140" y="324" width="220" height="34"/>
+  <text class="t" x="250" y="345">if op is W: mark the page dirty</text>
+  <path class="line" d="M250,358 L250,378"/>
+
+  <!-- 6 window -->
+  <rect class="box" x="120" y="380" width="260" height="52"/>
+  <text class="t" x="250" y="400">update the process's last-20 window:</text>
+  <text class="t" x="250" y="416">working set, fault rate, first uses</text>
+  <path class="line" d="M250,432 L250,452"/>
+
+  <!-- 7 phase change -->
+  <polygon class="dia new" points="250,454 370,494 250,534 130,494"/>
+  <text class="t" x="250" y="490">phase change?</text>
+  <text class="t s" x="250" y="506">(window all new + reuse)</text>
+  <path class="line" d="M370,494 L438,494"/>
+  <text class="lab" x="380" y="488">yes</text>
+  <rect class="box new" x="440" y="466" width="300" height="56"/>
+  <text class="t" x="590" y="487">count it; FIFO-RD clears the reference</text>
+  <text class="t" x="590" y="504">bits of all of this process's pages</text>
+  <path class="line" d="M590,522 L590,560 L362,560"/>
+  <path class="line" d="M250,534 L250,550"/>
+
+  <!-- 8 warnings -->
+  <rect class="box" x="120" y="552" width="260" height="52"/>
+  <text class="t" x="250" y="572">update demand D; warning if refs &#8805; 20,</text>
+  <text class="t" x="250" y="588">D &gt; F and window fault rate &#8805; 0.50</text>
+  <path class="line" d="M250,604 L250,624"/>
+
+  <!-- 9 last ref? -->
+  <polygon class="dia" points="250,626 350,660 250,694 150,660"/>
+  <text class="t" x="250" y="656">last reference</text>
+  <text class="t" x="250" y="670">of this process?</text>
+  <path class="line" d="M350,660 L438,660"/>
+  <text class="lab" x="362" y="654">yes</text>
+  <rect class="box" x="440" y="630" width="300" height="60"/>
+  <text class="t" x="590" y="650">finish: flush its dirty pages (completion</text>
+  <text class="t" x="590" y="666">flushes), free its frames, drop it from D;</text>
+  <text class="t" x="590" y="682">the clock hand stays where it is</text>
+  <path class="line" d="M590,690 L590,724 L362,724"/>
+  <path class="line" d="M250,694 L250,708"/>
+
+  <!-- 10 log -->
+  <rect class="box" x="140" y="710" width="220" height="30"/>
+  <text class="t" x="250" y="730">write the step log row</text>
+  <path class="line" d="M140,725 L12,725 L12,28 L138,28"/>
+  <text class="lab" x="18" y="718">next step</text>
+</svg>

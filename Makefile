@@ -16,22 +16,26 @@ bin/test_sim: tests/test_sim.c src/sim.c src/trace.c src/sim.h src/trace.h | bin
 bin:
 	mkdir -p bin
 
-# Unit tests: every case from the proposal's test plan plus the invariants.
+# Unit tests: the proposal's test plan, FIFO-RD, and the invariants after every step.
 test: bin/test_sim
 	./bin/test_sim
 
-# All experiments: generates traces, runs every policy, writes CSVs and charts.
+# All experiments: generates traces, runs every policy, writes CSVs and charts (~3 min).
 experiments: bin/vmsim bin/vmgen
 	python3 analysis/run_experiments.py
 
-# Progress report PDF from docs/progress_report.html (needs Google Chrome).
-# Screenshots saved in docs/screenshots/ are picked up automatically.
+# Final report PDF from docs/final_report.html (needs Google Chrome).
 CHROME ?= /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
 report:
 	cd docs && "$(CHROME)" --headless=new --disable-gpu --no-pdf-header-footer \
-	    --print-to-pdf=ICS433_Phase2_Progress_Report.pdf "file://$$PWD/progress_report.html"
+	    --print-to-pdf=ICS433_Final_Report.pdf "file://$$PWD/final_report.html"
+
+# Submission archive of everything committed to git (no binaries, no converted CSVs).
+zip:
+	mkdir -p dist
+	git archive --format=zip --prefix=os_project/ -o dist/ICS433_VM_Simulator.zip HEAD
 
 clean:
 	rm -rf bin
 
-.PHONY: all test experiments report clean
+.PHONY: all test experiments report zip clean

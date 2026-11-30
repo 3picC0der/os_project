@@ -1,4 +1,10 @@
+# build output
 bin/
-data/*.csv
+dist/
 __pycache__/
+
+# MSR traces converted to CSV by `make experiments` (large; the .zst files are committed)
+data/*.csv
+
+# OS files
 .DS_Store
