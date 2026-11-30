@@ -32,9 +32,10 @@ report:
 
 # Submission archive of everything committed to git (no binaries, no converted CSVs).
 # The MSR traces in data/ are left out (see .gitattributes); they stay in the repository.
+ZIP = dist/ICS433_Final_Project_Belal_Shebl_Muhammad_Ammar_Sohail.zip
 zip:
 	mkdir -p dist
-	git archive --format=zip --prefix=os_project/ -o dist/ICS433_VM_Simulator.zip HEAD
+	git archive --format=zip --prefix=ICS433_Final_Project/ -o $(ZIP) HEAD
 
 clean:
 	rm -rf bin

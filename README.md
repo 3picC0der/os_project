@@ -5,8 +5,9 @@ Team: Belal Shebl (202361930), Muhammad Ammar Sohail (202356790).
 
 A multi-process virtual-memory simulator written in C. Python is used only to run
 the experiments and draw the charts. The final report is
-[`docs/ICS433_Final_Report.pdf`](docs/ICS433_Final_Report.pdf), and the presentation slides are
-[`docs/ICS433_Final_Presentation.pptx`](docs/ICS433_Final_Presentation.pptx).
+[`docs/ICS433_Final_Report.pdf`](docs/ICS433_Final_Report.pdf), the presentation slides are
+[`docs/ICS433_Final_Presentation.pptx`](docs/ICS433_Final_Presentation.pptx), and the live-demo
+script with expected output is [`docs/DEMO.md`](docs/DEMO.md).
 
 ## What the project does
 
